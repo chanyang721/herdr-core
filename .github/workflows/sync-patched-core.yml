@@ -38,6 +38,10 @@ jobs:
         run: |
           set -eu
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          runs=$(gh run list --workflow patched-release.yml --limit 100 --json headBranch,status --repo "$GITHUB_REPOSITORY")
-          if jq -e --arg tag "$TAG" 'any(.[]; .headBranch == $tag and .status != "completed")' <<<"$runs"; then exit 0; fi
+          runs=$(gh run list --workflow patched-release.yml --branch "$TAG" --limit 1 --json databaseId,status --repo "$GITHUB_REPOSITORY")
+          if jq -e 'length > 0' <<<"$runs" >/dev/null; then
+            if jq -e '.[0].status != "completed"' <<<"$runs" >/dev/null; then exit 0; fi
+            # Keep the successful platform artifact when the other runner was unavailable.
+            gh run rerun "$(jq -r '.[0].databaseId' <<<"$runs")" --failed --repo "$GITHUB_REPOSITORY" && exit 0
+          fi
           gh workflow run patched-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

@@ -26,8 +26,8 @@ jobs:
       matrix:
         include:
           - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022 }
-          - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-15 }
-    runs-on: ${{ matrix.runner }}
+          - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-26 }
+    runs-on: ${{ matrix.name == 'macos-aarch64' && github.run_attempt > 1 && 'macos-15' || matrix.runner }}
     timeout-minutes: 90
     defaults:
       run:
@@ -50,7 +50,7 @@ jobs:
         run: scripts/fetch-conpty.ps1 -Dest target/${{ matrix.target }}/debug
       - name: Test runtime on its target platform
         run: |
-          cargo test --locked -p herdr-core --target ${{ matrix.target }} --lib --test m0 --test m4 --test remote --test windows -- --test-threads 2
+          cargo test --locked -p herdr-core --target ${{ matrix.target }} --lib --test m0 --test m4 --test remote --test windows --test update -- --test-threads 2
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
       - name: Bundle and ad-hoc sign (macOS)
