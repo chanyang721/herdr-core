@@ -34,11 +34,11 @@ jobs:
           - { name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-15 }
           # Cross-build on Apple Silicon; verify the Intel binary under Rosetta.
           - { name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-15 }
-          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2025 }
+          - { name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     # Only tag pushes can use the release environment's Apple certificate.
     environment: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'build' }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -68,12 +68,30 @@ jobs:
           [ "$want" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
-      - name: Sign macOS binary
+      - name: Assemble macOS bundle
+        if: runner.os == 'macOS'
+        run: sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'
+      - name: Sign macOS bundle and standalone executable
         if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE_P12: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-        run: scripts/mac-sign target/${{ matrix.target }}/release/herdr-core
+        run: |
+          if [ "$IS_TAG" = true ] && [ "${{ github.event_name }}" = push ]; then
+            : "${APPLE_CERTIFICATE_P12:?missing release certificate}"
+            : "${APPLE_CERTIFICATE_PASSWORD:?missing release certificate password}"
+          fi
+          scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
+          scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
+      - name: Notarize macOS bundle and standalone executable
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          bash scripts/mac-notarize 'target/${{ matrix.target }}/release/Herdr Core.app'
+          bash scripts/mac-notarize 'target/${{ matrix.target }}/release/herdr-core'
       - name: Pack
         if: runner.os != 'Windows'
         run: |
@@ -81,6 +99,7 @@ jobs:
           "$bin" --version # it runs on its own platform
           if [ "${{ runner.os }}" = Linux ]; then file "$bin" | grep -q 'static' || { file "$bin"; echo "not static"; exit 1; }; fi
           mkdir -p dist
+          if [ "${{ runner.os }}" = macOS ]; then bin="$(dirname "$bin")/Herdr Core.app"; fi
           sh scripts/package "$bin" dist/herdr-core-${{ matrix.name }}.tar.gz
       # Windows: a zip of the exe, Microsoft's ConPTY (Windows' own swallows
       # answers to programs) and its notices. Zipped by Windows' tar, which
@@ -120,7 +139,7 @@ jobs:
       github.triggering_actor == 'ogulcancelik' && vars.AZURE_SIGNING_PROFILE != ''
       && ((github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_dispatch')
     environment: signing
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 15
     permissions:
       contents: read
