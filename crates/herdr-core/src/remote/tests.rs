@@ -3,6 +3,98 @@ use crate::events::{Filter, Sink};
 use crate::paths::Paths;
 use std::sync::atomic::AtomicBool;
 
+#[tokio::test]
+async fn removing_or_replacing_a_machine_drops_its_status_poll() {
+    for replacement in [false, true] {
+        let root = std::path::PathBuf::from(format!("/var/tmp/hc-poll-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            socket: root.join("core.sock"),
+            holder_socket: root.join("holder.sock"),
+            state: root.clone(),
+            config: root.join("config.toml"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+        let machine: Machine = serde_json::from_value(json!({
+            "name": "away", "target": "away", "id": "away", "host": "away",
+            "version": "test", "session": null
+        }))
+        .unwrap();
+        core.lock().machines.push(machine.clone());
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let dialed = crate::machines::Dialed {
+            stdin: child.stdin.take().unwrap(),
+            stdout: tokio::io::BufReader::new(child.stdout.take().unwrap()),
+            stderr: child.stderr.take().unwrap(),
+            child,
+            hello: json!({}),
+        };
+        let owner = core.clone();
+        let task = tokio::spawn(async move { hold(&owner, &machine, dialed).await });
+        core.lock().line_tasks.insert("away".into(), task.abort_handle());
+        let line = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(LineState::Connected(line)) = core.lock().lines.get("away")
+                    && !lock(&line.pending).is_empty()
+                {
+                    break line.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let weak = Arc::downgrade(&line);
+        drop(line);
+        {
+            let mut st = core.lock();
+            forget(&core, &mut st, "away");
+            if replacement {
+                st.lines.insert("away".into(), LineState::Connecting);
+            } else {
+                st.machines.clear();
+            }
+        }
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("removed line is still retained by a detached poll");
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn a_send_on_an_already_closed_line_fails_without_waiting() {
+    for writer_gone in [false, true] {
+        let (frames, mut rx) = mpsc::unbounded_channel();
+        let line = Line::new(frames, &json!({}));
+        if writer_gone {
+            rx.close();
+        } else {
+            line.close(); // The writer may not have finished shutting down yet.
+        }
+        let sent = tokio::time::timeout(
+            Duration::from_millis(200),
+            line.call("away", "terminal.send", json!({"terminal": "t1", "text": "hi"}), Duration::from_secs(30)),
+        )
+        .await
+        .expect("a closed transport must not hold a send");
+        assert!(sent.unwrap_err().message.contains("lost the line"));
+        assert!(lock(&line.pending).is_empty());
+    }
+}
+
 #[test]
 fn automatic_input_requires_support_at_every_hop() {
     for features in [json!([]), json!(["automatic_input"])] {
@@ -20,8 +112,8 @@ fn automatic_input_requires_support_at_every_hop() {
 #[tokio::test]
 async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
     for (feature, confirmed) in [(false, true), (true, false), (true, true)] {
-        let root = std::path::PathBuf::from(format!(
-            "/var/tmp/hc-automatic-relay-{}-{}",
+        let root = crate::test_tmp().join(format!(
+            "hc-automatic-relay-{}-{}",
             std::process::id(),
             crate::platform::random_hex()
         ));
@@ -42,19 +134,25 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
             id: "remote".into(),
             host: "away".into(),
             version: "test".into(),
+            keeps_running_after_logout: None,
+            logout_linger_user: None,
         };
         let conn = Arc::new(Conn::default());
         conn.with(|out| out.open(7));
         let (old_frames, mut old_rx) = mpsc::unbounded_channel();
+        conn.outbox().set_relayed(7, true);
         core.lock().relayed.insert(
             (conn_key(&conn), 7),
             Relayed {
+                active_at: std::time::Instant::now(),
                 automatic_input: true,
                 line: Line::new(old_frames, &json!({"features": ["automatic_input"]})),
                 there: 9,
                 conn: conn.clone(),
                 machine: machine.id.clone(),
+                terminal: "t1".into(),
                 params: json!({"terminal": "t1"}),
+                size_pending: false,
             },
         );
         assert!(relay_in(&core, &conn, 7, wire::AUTOMATIC_INPUT, b"\x1b"));
@@ -81,6 +179,79 @@ async fn automatic_input_survives_relays_but_not_a_capability_downgrade() {
         drop(core);
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[tokio::test]
+async fn reattach_applies_missed_sizes_without_replaying_delivered_activity() {
+    let root = crate::test_tmp().join(format!("hc-reattach-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away", "version": "test"
+    }))
+    .unwrap();
+    let conn = Arc::new(Conn::default());
+    let (old_frames, _old_rx) = mpsc::unbounded_channel();
+    let old = Line::new(old_frames, &json!({}));
+    let (frames, mut rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let now = std::time::Instant::now();
+    for (ch, active_at, target, via) in
+        [(7, now - Duration::from_secs(1), "t1", &old), (8, now, "t1", &old), (9, now, "t2", &line)]
+    {
+        conn.with(|out| {
+            out.open(ch);
+            out.set_relayed(ch, true);
+        });
+        core.lock().relayed.insert(
+            (conn_key(&conn), ch),
+            Relayed {
+                active_at,
+                automatic_input: false,
+                line: via.clone(),
+                there: ch,
+                conn: conn.clone(),
+                machine: machine.id.clone(),
+                terminal: target.into(),
+                params: json!({"terminal": target, "cols": 80, "rows": 24}),
+                size_pending: false,
+            },
+        );
+    }
+    let task = tokio::spawn(reattach(core.clone(), machine, line.clone()));
+    let frame = rx.recv().await.unwrap();
+    let first: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    let size = [132, 0, 45, 0];
+    assert!(relay_in(&core, &conn, 7, wire::RESIZE, &size));
+    line.take_reply(json!({"id": first["id"], "result": {"channel": 17}}));
+    assert_eq!(rx.recv().await.unwrap(), wire::encode(17, wire::RESIZE, &size));
+    let frame = rx.recv().await.unwrap();
+    let second: Value = serde_json::from_slice(&frame[wire::HEADER..]).unwrap();
+    let missed = [90, 0, 30, 0];
+    assert!(relay_in(&core, &conn, 8, wire::RESIZE, &missed));
+    assert!(relay_in(&core, &conn, 7, wire::FOCUS, &[1]));
+    assert!(relay_in(&core, &conn, 9, wire::RESIZE, &size));
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(17, wire::FOCUS, &[1]));
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(9, wire::RESIZE, &size));
+    line.take_reply(json!({"id": second["id"], "result": {"channel": 18}}));
+    task.await.unwrap();
+    assert!(rx.try_recv().is_err(), "a newer viewer is already in control and B was never disconnected");
+    {
+        let st = core.lock();
+        assert_eq!(st.relayed[&(conn_key(&conn), 7)].params["cols"], 132);
+        assert_eq!(st.relayed[&(conn_key(&conn), 8)].params["cols"], 90);
+    }
+    assert!(relay_in(&core, &conn, 8, wire::FOCUS, &[1]));
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(18, wire::RESIZE, &missed));
+    assert_eq!(rx.try_recv().unwrap(), wire::encode(18, wire::FOCUS, &[1]));
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -114,7 +285,7 @@ async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
         let request: Value = serde_json::from_slice(&request[wire::HEADER..]).unwrap();
         line.take_reply(json!({"id": request["id"], "result": {"channel": 9, "resize_notifications": false}}));
         // Model buffered DATA consumed before the awakened caller can run.
-        if let Some((sink, here)) = lock(&line.streams).get(&9) {
+        if let Some(Stream { sink: (sink, here), .. }) = lock(&line.streams).get(&9) {
             sink.with(|out| {
                 out.data(*here, b"unsupported fallback paint");
             });
@@ -133,11 +304,8 @@ async fn reconnect_rejects_downgrade_before_mapping_fallback_data() {
 
 #[tokio::test]
 async fn failed_reattach_drains_pending_data_before_close() {
-    let root = std::path::PathBuf::from(format!(
-        "/var/tmp/hc-reattach-drain-{}-{}",
-        std::process::id(),
-        crate::platform::random_hex()
-    ));
+    let root =
+        crate::test_tmp().join(format!("hc-reattach-drain-{}-{}", std::process::id(), crate::platform::random_hex()));
     let paths = Paths {
         socket: root.join("core.sock"),
         holder_socket: root.join("holder.sock"),
@@ -155,6 +323,8 @@ async fn failed_reattach_drains_pending_data_before_close() {
         id: "remote".into(),
         host: "away".into(),
         version: "test".into(),
+        keeps_running_after_logout: None,
+        logout_linger_user: None,
     };
     let conn = Arc::new(Conn::default());
     conn.with(|out| {
@@ -169,12 +339,15 @@ async fn failed_reattach_drains_pending_data_before_close() {
     core.lock().relayed.insert(
         (conn_key(&conn), 7),
         Relayed {
+            active_at: std::time::Instant::now(),
             automatic_input: true,
             line: old_line,
             there: 9,
             conn: conn.clone(),
             machine: machine.id.clone(),
+            terminal: "t1".into(),
             params: json!({"terminal": "t1"}),
+            size_pending: false,
         },
     );
     drop(old_rx); // The viewer survives its old line.
@@ -205,11 +378,8 @@ async fn failed_reattach_drains_pending_data_before_close() {
 
 #[test]
 fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
-    let root = std::path::PathBuf::from(format!(
-        "/var/tmp/hc-doc-missed-{}-{}",
-        std::process::id(),
-        crate::platform::random_hex()
-    ));
+    let root =
+        crate::test_tmp().join(format!("hc-doc-missed-{}-{}", std::process::id(), crate::platform::random_hex()));
     let paths = Paths {
         socket: root.join("core.sock"),
         holder_socket: root.join("holder.sock"),
@@ -227,6 +397,8 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
         id: "remote".into(),
         host: "rohan".into(),
         version: "test".into(),
+        keeps_running_after_logout: None,
+        logout_linger_user: None,
     };
     let (tx, mut rx) = mpsc::channel(4);
     let (filtered_tx, mut filtered_rx) = mpsc::channel(4);
@@ -292,4 +464,92 @@ fn remote_misses_and_renames_keep_subscribers_on_the_current_machine() {
     assert!(rx.try_recv().is_err(), "removed machines must not emit doc events");
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_line_lost_notice_shows_even_if_the_line_dropped_mid_sequence() {
+    let mut peer = ghostty_vt::Terminal::new(48, 3, 1 << 20);
+    peer.write(b"top-row\r\nsecond-row\r\nbottom-row");
+    let mut viewer = ghostty_vt::Terminal::new(48, 3, 1 << 20);
+    viewer.write(&peer.paint(0));
+    let before = viewer.plain_text();
+    viewer.write(b"\x1b_Gm=1;AAAA");
+    viewer.write(lost_notice("rohan", 48).as_bytes());
+    assert!(viewer.plain_text().contains("[line to rohan lost; reconnecting...]"));
+    viewer.write(&peer.paint(0));
+    let after = viewer.plain_text();
+    assert_eq!(after, before, "the notice must not add lines to scrollback");
+}
+
+#[test]
+fn the_line_lost_notice_fits_narrow_grids_without_changing_autowrap() {
+    for (cols, text) in [(11, "[line lost]"), (4, "lost"), (1, "!"), (0, "!")] {
+        for wrap in [true, false] {
+            let mut viewer = ghostty_vt::Terminal::new(cols.max(1), 2, 1 << 20);
+            viewer.write(if wrap { b"\x1b[?7h" } else { b"\x1b[?7l" });
+            assert_eq!(viewer.dec_mode(7), wrap);
+            viewer.write(b"x\r\ny");
+            viewer.write(lost_notice("rohan", u64::from(cols)).as_bytes());
+            assert_eq!(viewer.dec_mode(7), wrap);
+            assert_eq!(viewer.plain_text().trim_end(), format!("x\n{text}"), "width {cols}, autowrap {wrap}");
+            assert_eq!(viewer.paint(1), viewer.paint(0), "no scrollback at width {cols}, autowrap {wrap}");
+        }
+    }
+}
+
+#[test]
+fn frames_on_a_connection_that_never_relayed_do_not_wait_for_the_state_lock() {
+    let root = crate::test_tmp().join(format!("hc-relay-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    // Stands in for output being parsed.
+    let parsing = core.lock();
+    let (done, credited) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let credit =
+        std::thread::spawn(move || done.send(relay_in(&c, &conn, 7, wire::CREDIT, &1u32.to_le_bytes())).unwrap());
+    let relayed = credited.recv_timeout(std::time::Duration::from_secs(2));
+    drop(parsing);
+    credit.join().unwrap();
+    assert_eq!(relayed, Ok(false));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel_is_relayed() {
+    let root = crate::test_tmp().join(format!("hc-relay-shared-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let conn = Arc::new(Conn::default());
+    conn.with(|out| {
+        out.open(1);
+        out.set_relayed(1, true);
+        out.open(2);
+    });
+    // Stands in for output being parsed.
+    let parsing = core.lock();
+    let (done, credited) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let credit =
+        std::thread::spawn(move || done.send(relay_in(&c, &conn, 2, wire::CREDIT, &1u32.to_le_bytes())).unwrap());
+    let relayed = credited.recv_timeout(std::time::Duration::from_secs(2));
+    drop(parsing);
+    credit.join().unwrap();
+    assert_eq!(relayed, Ok(false));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
 }
