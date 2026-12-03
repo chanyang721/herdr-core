@@ -43,8 +43,12 @@ def main():
         run('git', 'merge', '--no-edit', '--no-ff', head)
     # Candidate code gets no say in which workflows run under the fork's credentials.
     run('git', 'restore', '--source', control, '--staged', '--worktree', '--', '.github/workflows')
-    if subprocess.call(['git', 'diff', '--cached', '--quiet']) == 1:
-        run('git', 'commit', '-m', 'ci(fork): use the reviewed fork workflows')
+    # Publish a single commit on the trusted fork tree. Its workflows are byte-identical
+    # to its first parent's, and its source parents remain independently verifiable.
+    tree = run('git', 'write-tree')
+    parents = [arg for head in [control, base, *(s for _, s in requests)] for arg in ('-p', head)]
+    candidate = run('git', 'commit-tree', tree, *parents, '-m', 'build(fork): integrate upstream and ready patches')
+    run('git', 'diff', '--exit-code', control, candidate, '--', '.github/workflows')
     signature = control + '\n' + base + '\n' + ''.join(f'{n} {s}\n' for n, s in requests)
     digest = hashlib.sha256(signature.encode('ascii')).hexdigest()
     tag = f'core-sync-{digest}'
@@ -52,12 +56,12 @@ def main():
     if existing:
         run('git', 'fetch', '--no-tags', 'origin', f'refs/tags/{tag}')
         # Author dates can differ between runs. Only reuse the same tree and parents' history.
-        if run('git', 'rev-parse', 'FETCH_HEAD^{tree}') != run('git', 'rev-parse', 'HEAD^{tree}'):
+        if run('git', 'rev-parse', 'FETCH_HEAD^{tree}') != tree:
             raise RuntimeError('tag already names a different tree')
         for head in [base, *(s for _, s in requests)]:
             run('git', 'merge-base', '--is-ancestor', head, 'FETCH_HEAD')
     else:
-        run('git', 'push', 'origin', f'HEAD:refs/tags/{tag}')
+        run('git', 'push', 'origin', f'{candidate}:refs/tags/{tag}')
     with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as out:
         print(f'tag={tag}', file=out)
 
