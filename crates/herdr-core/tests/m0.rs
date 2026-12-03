@@ -9,6 +9,24 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Stdio;
 
 #[test]
+fn discoverable_errors_use_their_wire_codes() {
+    let doc = herdr_core::api::openrpc();
+    for (method, kind, code) in [
+        ("terminal.send", "cancelled", -32000),
+        ("server.restart", "invalid_params", -32602),
+        ("terminal.put_begin", "internal", -32603),
+        ("terminal.put_chunk", "internal", -32603),
+        ("terminal.put_finish", "internal", -32603),
+    ] {
+        let method = doc["methods"].as_array().unwrap().iter().find(|m| m["name"] == method).unwrap();
+        assert!(
+            method["errors"].as_array().unwrap().iter().any(|e| e["data"]["kind"] == kind && e["code"] == code),
+            "{method}"
+        );
+    }
+}
+
+#[test]
 fn invalid_utf8_arguments_are_usage_errors_not_panics() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
@@ -99,6 +117,18 @@ fn plain_mode_speaks_json_rpc_lines() {
 }
 
 #[test]
+fn a_list_without_machines_still_has_them() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    // The schema says `machines` is required: no machines is an empty list.
+    let list = s.connect().call(1, "terminal.list", json!({}));
+    assert_eq!(list["result"]["machines"], json!([]), "{list}");
+    // hc ls stays short for agents: no empty key there.
+    let ls = s.json(&["ls"]);
+    assert!(ls.get("machines").is_none(), "{ls}");
+}
+
+#[test]
 fn the_schema_is_openrpc_and_the_committed_file_matches_the_code() {
     let s = Session::new();
     let full = s.json(&["schema"]);
@@ -112,7 +142,7 @@ fn the_schema_is_openrpc_and_the_committed_file_matches_the_code() {
         let name = &r[..r.find('"').unwrap()];
         assert!(defs.contains_key(name), "dangling $ref {name}");
     }
-    assert_eq!(text.matches("\"first_message\"").count(), 1, "RunResult once");
+    assert_eq!(text.matches("\"first_message\"").count(), 2, "RunResult and retained Terminal failure");
     let run = full["methods"].as_array().unwrap().iter().find(|m| m["name"] == "terminal.run").unwrap();
     let argv = run["params"].as_array().unwrap().iter().find(|p| p["name"] == "argv").unwrap();
     assert_eq!(argv["required"], false, "none: that machine's own shell: {argv}");
