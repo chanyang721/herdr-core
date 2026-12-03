@@ -2,7 +2,7 @@
 //! bytes (minus answered queries), input, and who sets the size.
 
 use crate::holder_proto as proto;
-use crate::relay::Relay;
+use crate::relay::image_answer_wait;
 use crate::rpc::RpcError;
 use crate::runtime::{Core, State};
 use crate::wire::Conn;
@@ -10,6 +10,7 @@ use ghostty_vt::Rgb;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 #[cfg(test)]
@@ -40,6 +41,14 @@ pub struct Viewer {
     display: Display,
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
+    answers: crate::relay::Answers,
+}
+
+impl Display {
+    /// Answer the program's color and cell-size queries with these facts.
+    pub(crate) fn apply(&self, screen: &mut ghostty_vt::Terminal) {
+        screen.set_display(rgb(&self.fg), rgb(&self.bg), rgb(&self.cursor), self.cell.map(|[w, h]| (w, h)));
+    }
 }
 
 fn rgb(hex: &Option<String>) -> Option<Rgb> {
@@ -83,8 +92,11 @@ impl Core {
             active_at: (!req.resumed).then(Instant::now),
             display: req.display,
             recovering,
+            answers: Default::default(),
         });
-        self.apply_size(&mut st, id);
+        if !req.observe {
+            self.apply_size(&mut st, id);
+        }
         let paint = first_paint(&st, id, req.history);
         st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
         conn.with(|out| {
@@ -99,9 +111,43 @@ impl Core {
         Ok(channel)
     }
 
+    /// A single runtime task owns image deadlines, including output from holder threads.
+    pub async fn expire_image_answers(self: Arc<Self>) {
+        loop {
+            let next = {
+                let mut st = self.lock();
+                let now = tokio::time::Instant::now();
+                let due: Vec<_> = st
+                    .image_deadlines
+                    .iter()
+                    .filter(|(_, (_, at))| *at <= now)
+                    .map(|(&id, &(wait, _))| (id, wait))
+                    .collect();
+                for (id, wait) in due {
+                    st.image_deadlines.remove(&id);
+                    let late = st.relays.get_mut(&id).map(|r| r.expire(wait)).unwrap_or_default();
+                    let Some(gate) = st.gates.get_mut(&id) else { continue };
+                    let late = gate.viewer(&late, false);
+                    if let Some(link) = st.link(id) {
+                        link.input(id, &late);
+                    }
+                }
+                st.image_deadlines.values().map(|&(_, at)| at).min()
+            };
+            match next {
+                Some(at) => tokio::select! {
+                    _ = tokio::time::sleep_until(at) => {}
+                    _ = self.image_due.notified() => {}
+                },
+                None => self.image_due.notified().await,
+            }
+        }
+    }
+
     /// Program output: through the relay to the screen and every viewer,
     /// then whatever status or title it reported.
-    pub fn output(&self, st: &mut State, id: u32, bytes: &[u8]) {
+    pub fn output(self: &Arc<Self>, st: &mut State, id: u32, bytes: &[u8]) {
+        self.resume_output(st, id, bytes, crate::runtime::now_ms());
         st.last_output.insert(id, Instant::now());
         *st.output_seq.entry(id).or_default() += 1;
         if let Some(t) = st.reg.terminals.get_mut(&id) {
@@ -110,7 +156,7 @@ impl Core {
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
         let scrolling = st.stitching.contains(&id);
         let instance = st.reg.terminals.get(&id).and_then(|t| t.holder.clone());
-        let State { screens, relays, viewers, holders, output_watch, .. } = st;
+        let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
         let holder = holders.iter().find(|l| Some(&l.instance) == instance.as_ref());
         let Some(screen) = screens.get_mut(&id) else { return };
         let relay = relays.entry(id).or_default();
@@ -121,8 +167,15 @@ impl Core {
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
+        relay.expect_answers(viewers.get_mut(&id).into_iter().flatten().filter(|v| !v.observe).map(|v| &mut v.answers));
+        let (replies, wait) = relay.take_replies(screen, answering(viewers.get(&id)));
+        let replies = ordered_replies(gates.entry(id).or_default(), &replies);
         if let Some(link) = holder {
-            link.input(id, &Relay::take_responses(screen));
+            link.input(id, &replies);
+        }
+        if let Some(wait) = wait {
+            st.image_deadlines.insert(id, (wait, tokio::time::Instant::now() + image_answer_wait()));
+            self.image_due.notify_one();
         }
         let reports = screen.take_status_reports();
         let title = screen.take_title_changed().then(|| screen.title());
@@ -199,21 +252,30 @@ impl Core {
     }
 
     pub fn status_changed(&self, st: &mut State, id: u32, change: crate::status::Change) {
-        let t = &st.reg.terminals[&id];
-        let (status, records, turn, reported) = (t.status.clone(), t.records.clone(), t.turn, t.reported);
+        let t = st.reg.terminals.get_mut(&id).expect("reported terminal");
+        let first_task_finished = t.first_task_turn.is_some_and(|turn| {
+            t.turn > turn
+                || (change.root_report
+                    && t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "done" | "blocked" | "error")))
+        });
+        if first_task_finished {
+            t.first_task_turn = None;
+        }
+        let (status, records, turn, reported, status_ms) =
+            (t.status.clone(), t.records.clone(), t.turn, t.reported, t.status_ms);
         if change.status {
             self.emit(
                 st,
                 "status",
                 id,
-                serde_json::json!({"status": status, "records": records, "reported": reported}),
+                serde_json::json!({"status": status, "records": records, "reported": reported, "status_ms": status_ms}),
             );
         }
         if change.turn_ended {
             let state = status.map(|s| s.state);
             self.emit(st, "turn", id, serde_json::json!({"turn": turn, "state": state}));
         }
-        if (change.turn_ended || change.stuck) && st.reg.terminals[&id].is_live() {
+        if (change.turn_ended || change.stuck || first_task_finished) && st.reg.terminals[&id].is_live() {
             self.news(st, id);
         }
     }
@@ -244,7 +306,19 @@ impl Core {
             self.touch(&mut st, conn, channel, |_| {})
         };
         if let Some(id) = id {
-            let now = st.gates.entry(id).or_default().viewer(bytes, !automatic);
+            let (bytes, answered) = Self::viewer(&mut st, conn, channel).unwrap().1.answers.input(bytes, automatic);
+            let mut now = Vec::new();
+            let mut from = 0;
+            let viewer = Some((conn, channel));
+            // Insert at the complete answer, before any trailing unfinished APC.
+            // Queue both through the gate so expiry cannot overtake them.
+            for (end, query) in answered {
+                now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..end], !automatic, viewer));
+                let waited = st.relays.get_mut(&id).map(|r| r.answered(&[(end, query)])).unwrap_or_default();
+                now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
+                from = end;
+            }
+            now.extend(st.gates.entry(id).or_default().viewer_from(&bytes[from..], !automatic, viewer));
             if let Some(link) = st.link(id) {
                 link.input(id, &now);
             }
@@ -296,9 +370,13 @@ impl Core {
         self.unsubscribe(&mut st, conn, channel);
         let mut touched = Vec::new();
         for (id, vs) in st.viewers.iter_mut() {
-            let before = vs.len();
-            vs.retain(|v| !(Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel)));
-            if vs.len() != before {
+            let mut typing_left = false;
+            vs.retain(|v| {
+                let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
+                typing_left |= leaves && !v.observe;
+                !leaves
+            });
+            if typing_left {
                 touched.push(*id);
             }
         }
@@ -331,6 +409,7 @@ impl Core {
         let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| v.resize_notifications) {
             v.repaint_pending = true;
+            v.conn.repaints.store(true, Ordering::SeqCst);
             v.conn.with(|out| out.resize(v.channel, &size));
         }
         self.save_soon();
@@ -339,11 +418,18 @@ impl Core {
 
     /// Serialize only the latest grid, when a viewer has credit to receive it.
     pub fn prepare_repaints(&self, conn: &Arc<Conn>) {
+        // Most wakes have nothing to repaint: they must not wait while output is parsed.
+        if !conn.repaints.load(Ordering::SeqCst) {
+            return;
+        }
         let mut st = self.lock();
         let ids: Vec<u32> = st.viewers.keys().copied().collect();
         for id in ids {
             self.queue_resize_paints(&mut st, id, Some(conn));
         }
+        // Still set for a viewer without credit: its paint goes when credit wakes the writer.
+        let waiting = st.viewers.values().flatten().any(|v| v.repaint_pending && Arc::ptr_eq(&v.conn, conn));
+        conn.repaints.store(waiting, Ordering::SeqCst);
     }
 
     /// On exit there will be no later writer pass over this screen.
@@ -366,16 +452,42 @@ impl Core {
     }
 
     fn apply_display(&self, st: &mut State, id: u32, display: Option<&Display>) {
-        let Some(screen) = st.screens.get_mut(&id) else { return };
+        let answering = answering(st.viewers.get(&id));
+        let State { screens, relays, .. } = st;
+        let Some(screen) = screens.get_mut(&id) else { return };
         if let Some(d) = display {
-            screen.set_display(rgb(&d.fg), rgb(&d.bg), rgb(&d.cursor), d.cell.map(|[w, h]| (w, h)));
+            d.apply(screen);
         }
         // Display changes can notify an idle program, even without a resize or output.
-        let replies = Relay::take_responses(screen);
+        // In order behind a viewer's image answer; only output begins a wait.
+        let (replies, _) = relays.entry(id).or_default().take_replies(screen, answering);
+        let replies = ordered_replies(st.gates.entry(id).or_default(), &replies);
         if let Some(link) = st.link(id) {
             link.input(id, &replies);
         }
     }
+}
+
+/// DA1 must follow already queued viewer answers, even after their relay wait ended.
+/// Prompt queries and other screen replies remain immediate.
+fn ordered_replies(gate: &mut crate::input::Gate, replies: &[u8]) -> Vec<u8> {
+    let mut now = Vec::with_capacity(replies.len());
+    let mut i = 0;
+    while i < replies.len() {
+        if let Some(n) = crate::relay::da1_len(&replies[i..]) {
+            now.extend(gate.viewer(&replies[i..i + n], false));
+            i += n;
+        } else {
+            now.push(replies[i]);
+            i += 1;
+        }
+    }
+    now
+}
+
+/// Whether a viewer could answer an image: observers' replies never reach the program.
+fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
+    viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
 }
 
 /// The screen, then the latest 7501 report of every record and whether the
