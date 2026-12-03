@@ -62,7 +62,6 @@ jobs:
           tar -xOzf "$RUNNER_TEMP/previous.tar.gz" herdr-core > "$RUNNER_TEMP/previous-core"
           chmod 700 "$RUNNER_TEMP/previous-core"
           "$RUNNER_TEMP/previous-core" --version
-          echo "HC_OLD_BIN=$RUNNER_TEMP/previous-core" >> "$GITHUB_ENV"
       - name: Run upstream macOS checks
         if: runner.os == 'macOS'
         run: |
@@ -73,6 +72,12 @@ jobs:
             [ "$name" = stitch ] || suite+=(--test "$name")
           done
           cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${suite[@]}" -- --test-threads 2
+      - name: Exercise live upgrades from the published binary
+        if: runner.os == 'macOS'
+        run: |
+          export HC_OLD_BIN="$RUNNER_TEMP/previous-core"
+          cargo test --locked --target ${{ matrix.target }} --test upgrade -- --test-threads 2
+          cargo test --locked --target ${{ matrix.target }} --test macos an_old_core_hands_over_to_an_independent_fixed_core -- --exact
       - name: Test runtime on its target platform
         if: runner.os == 'Windows'
         run: |
