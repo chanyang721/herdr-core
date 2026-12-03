@@ -1,17 +1,9 @@
-# 초안: 포크(chanyang721/herdr-core)에만 둘 워크플로. 아직 포크에 올리지 않았다.
-# 넣을 곳: 포크 브랜치 patched/vX.Y.Z 의 .github/workflows/patched-release.yml (repatch 결과 위 별도 커밋)
-# 이름이 v* 가 아닌 태그(core-vX.Y.Z-pN)에서만 돈다: 업스트림 release.yml(v* 태그)은 건드리지 않는다.
-# 산출물: Windows zip, macOS(aarch64) tar.gz(ad-hoc 서명 "Herdr Core.app"), SHA256SUMS
-# 게시 경로는 태그 push(core-v*) 하나뿐이다. 수동 실행(workflow_dispatch)은 빌드 확인용이며
-# 릴리즈를 게시하지 않는다(산출물은 Actions artifact 로 7일만 남는다).
-# 모든 잡은 포크(chanyang721/herdr-core)에서만 돈다.
-# 공개 레포라 Actions 분(macOS 포함)은 무료. 쓰기 권한은 release 잡의 contents: write 하나뿐.
 name: patched-release
 
 on:
   push:
     tags: ["core-v*"]
-  workflow_dispatch: # 빌드 확인용: 게시하지 않는다
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,7 +17,7 @@ env:
 
 jobs:
   build:
-    name: build (tag push publishes; manual run is a build check only)
+    name: Build and test the candidate
     if: github.repository == 'chanyang721/herdr-core'
     strategy:
       fail-fast: true
@@ -50,17 +42,13 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-      - name: Patch is present
-        run: grep -qF 'doc, message_sent)' crates/herdr-core/src/api.rs
-      - name: Tests that cover the patch
+      - name: Prepare ConPTY for Windows tests
         if: runner.os == 'Windows'
         shell: pwsh
+        run: scripts/fetch-conpty.ps1 -Dest target/${{ matrix.target }}/debug
+      - name: Test runtime on its target platform
         run: |
-          scripts/fetch-conpty.ps1 -Dest target/debug
-          cargo test --locked -p herdr-core --test windows send_observation
-      - name: Tests that cover the patch (macOS)
-        if: runner.os == 'macOS'
-        run: cargo test --locked -p herdr-core --test m4 -- a_send_is_observed plain_shell_sends_have_no_terminal_sender
+          cargo test --locked -p herdr-core --target ${{ matrix.target }} --lib --test m0 --test m4 --test remote --test windows -- --test-threads 2
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
       - name: Bundle and ad-hoc sign (macOS)
@@ -94,10 +82,11 @@ jobs:
 
   release:
     needs: build
-    # 게시는 core-v* 태그 push 에서만.
     if: >-
       github.repository == 'chanyang721/herdr-core'
-      && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'core-v')
+      && github.ref_type == 'tag'
+      && ((github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'core-sync-'))
+          || (github.event_name == 'push' && startsWith(github.ref_name, 'core-v')))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -115,4 +104,4 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          gh release create "$TAG" dist/* --repo "$REPO" --target "$SHA" --title "$TAG" --notes "herdr-core $TAG, upstream tag plus the patches in patches.txt (commit $SHA)"
+          gh release create "$TAG" dist/* --repo "$REPO" --target "$SHA" --title "$TAG" --verify-tag --notes "Tested Windows and macOS builds of $SHA."

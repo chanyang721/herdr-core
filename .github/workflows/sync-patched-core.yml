@@ -1,0 +1,43 @@
+name: Sync patched Core
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-patched-core
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'chanyang721/herdr-core' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Merge current source and retain fork workflows
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 scripts/prepare-patched-core.py
+      - name: Build and test on both platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          runs=$(gh run list --workflow patched-release.yml --limit 100 --json headBranch,status --repo "$GITHUB_REPOSITORY")
+          if jq -e --arg tag "$TAG" 'any(.[]; .headBranch == $tag and .status != "completed")' <<<"$runs"; then exit 0; fi
+          gh workflow run patched-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
