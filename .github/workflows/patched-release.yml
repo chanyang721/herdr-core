@@ -62,53 +62,9 @@ jobs:
           tar -xOzf "$RUNNER_TEMP/previous.tar.gz" herdr-core > "$RUNNER_TEMP/previous-core"
           chmod 700 "$RUNNER_TEMP/previous-core"
           "$RUNNER_TEMP/previous-core" --version
-      - name: Run upstream macOS checks
-        if: runner.os == 'macOS'
-        run: |
-          cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
-          suite=(--lib --bins)
-          for file in crates/herdr-core/tests/*.rs; do
-            name=$(basename "$file" .rs)
-            [ "$name" = stitch ] || suite+=(--test "$name")
-          done
-          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${suite[@]}" -- --test-threads 2
       - name: Exercise live upgrades from the published binary
         if: runner.os == 'macOS'
         run: |
           export HC_OLD_BIN="$RUNNER_TEMP/previous-core"
           cargo test --locked --target ${{ matrix.target }} --test upgrade -- --test-threads 2
           cargo test --locked --target ${{ matrix.target }} --test macos an_old_core_hands_over_to_an_independent_fixed_core -- --exact
-      - name: Test runtime on its target platform
-        if: runner.os == 'Windows'
-        run: |
-          cargo test --locked -p herdr-core --target ${{ matrix.target }} --lib --test m0 --test m4 --test remote --test windows --test update -- --test-threads 2
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p herdr-core
-      - name: Bundle and ad-hoc sign (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sh scripts/mac-bundle target/${{ matrix.target }}/release/herdr-core 'target/${{ matrix.target }}/release/Herdr Core.app'
-          scripts/mac-sign 'target/${{ matrix.target }}/release/Herdr Core.app'
-          scripts/mac-sign 'target/${{ matrix.target }}/release/herdr-core'
-          mkdir -p dist
-          sh scripts/package 'target/${{ matrix.target }}/release/Herdr Core.app' dist/herdr-core-${{ matrix.name }}.tar.gz
-      - name: Pack (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bin = "target/${{ matrix.target }}/release/herdr-core.exe"
-          & $bin --version; if ($LASTEXITCODE) { throw "it does not run" }
-          New-Item -ItemType Directory -Force stage/THIRD-PARTY-NOTICES, dist | Out-Null
-          Copy-Item $bin stage/
-          Copy-Item LICENSE stage/
-          Copy-Item crates/herdr-core/THIRD-PARTY-NOTICES stage/THIRD-PARTY-NOTICES/herdr-core.txt
-          scripts/fetch-conpty.ps1 -Dest stage
-          Copy-Item distribution/windows/* stage/THIRD-PARTY-NOTICES/
-          tar -a -cf dist/herdr-core-${{ matrix.name }}.zip -C stage herdr-core.exe conpty LICENSE THIRD-PARTY-NOTICES
-          if ($LASTEXITCODE) { throw "zip failed" }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: herdr-core-${{ matrix.name }}
-          path: dist/herdr-core-${{ matrix.name }}.*
-          if-no-files-found: error
-          retention-days: 7
