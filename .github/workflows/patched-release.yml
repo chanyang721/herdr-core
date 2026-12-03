@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - { name: macos-aarch64, target: aarch64-apple-darwin, runner: xcode-27 }
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.name == 'macos-aarch64' && github.run_attempt == 2 && 'macos-26' || matrix.name == 'macos-aarch64' && github.run_attempt > 2 && 'macos-15' || matrix.runner }}
     timeout-minutes: 90
     defaults:
       run:
@@ -40,6 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
           targets: ${{ matrix.target }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -48,7 +49,37 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: scripts/fetch-conpty.ps1 -Dest target/${{ matrix.target }}/debug
+      - name: Verify upgrade from the published Mac binary
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          info=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "herdr-core-macos-aarch64.tar.gz") | [.browser_download_url, .digest] | @tsv')
+          IFS=$'\t' read -r url digest <<< "$info"
+          [[ "$url" == "https://github.com/$GITHUB_REPOSITORY/releases/download/"* && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          curl --fail --location --retry 3 --proto '=https' "$url" -o "$RUNNER_TEMP/previous.tar.gz"
+          (cd "$RUNNER_TEMP" && echo "${digest#sha256:}  previous.tar.gz" | shasum -a 256 --check)
+          tar -xOzf "$RUNNER_TEMP/previous.tar.gz" herdr-core > "$RUNNER_TEMP/previous-core"
+          chmod 700 "$RUNNER_TEMP/previous-core"
+          "$RUNNER_TEMP/previous-core" --version
+      - name: Run upstream macOS checks
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+          suite=(--lib --bins)
+          for file in crates/herdr-core/tests/*.rs; do
+            name=$(basename "$file" .rs)
+            [ "$name" = stitch ] || suite+=(--test "$name")
+          done
+          cargo test --locked --no-fail-fast --target ${{ matrix.target }} "${suite[@]}" -- --test-threads 2
+      - name: Exercise live upgrades from the published binary
+        if: runner.os == 'macOS'
+        run: |
+          export HC_OLD_BIN="$RUNNER_TEMP/previous-core"
+          cargo test --locked --target ${{ matrix.target }} --test upgrade -- --test-threads 2
+          cargo test --locked --target ${{ matrix.target }} --test macos an_old_core_hands_over_to_an_independent_fixed_core -- --exact
       - name: Test runtime on its target platform
+        if: runner.os == 'Windows'
         run: |
           cargo test --locked -p herdr-core --target ${{ matrix.target }} --lib --test m0 --test m4 --test remote --test windows --test update -- --test-threads 2
       - name: Build
