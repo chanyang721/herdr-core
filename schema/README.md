@@ -30,7 +30,7 @@ Any language or `socat` works.
 
 ```
 → {"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}
-← {"jsonrpc":"2.0","id":1,"result":{"terminals":[...],"hidden_finished":0}}
+← {"jsonrpc":"2.0","id":1,"result":{"terminals":[...],"hidden_finished":0,"machines":[]}}
 ```
 
 Errors are JSON-RPC errors with a stable kind and a hint:
@@ -40,7 +40,9 @@ Errors are JSON-RPC errors with a stable kind and a hint:
 ```
 
 `hello` with `{"framed": true}` switches the connection to **framed mode**
-after its reply. Attach needs it; everything else works in both modes.
+after its reply. Use framed mode for `terminal.attach` and the four upload
+methods `terminal.put_begin`, `terminal.put_chunk`, `terminal.put_finish` and
+`terminal.put_abort`. Other methods work in both modes.
 
 ## Framed mode
 
@@ -132,12 +134,24 @@ Each event's `data`, and how to apply it to a snapshot:
 | `keep` | `{keep}` | set `keep` |
 | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
 | `removed` | `{}` | drop it |
-| `status` | `{status, records, reported}`: the root status (null when cleared), every record by key, whether it ever reported | replace all three |
+| `status` | `{status, records, reported, status_ms}`: the root status (null when cleared), every record by key, whether it ever reported, and when the root state last changed (epoch ms, or null) | replace all fields present, keeping the last known timestamp for older peers that omit it |
 | `turn` | `{turn, state}`: the turn counter after a turn ended, and the word it ended on | set `turn` |
 | `title` | `{title}` | set `title` |
 | `labels` | `{labels}`: all labels now; plus `record` (the whole `Terminal`) when it newly matches your filter | replace `labels`; with `record`, add it; with a label filter, a terminal that no longer matches leaves your view (you still get this event) |
 | `size` | `{cols, rows}` | set both |
 | `foreground` | `{pid, name, argv, cwd}`, or null: what runs in it now (the foreground process group's leader) and its folder; read about twice a second | set `foreground` |
+| `message_sent` | `{from}`: an explicit `terminal.send` input sequence returned; `from` is the terminal caller's address or null | nothing to apply |
+
+`message_sent` observes the input attempt before start detection (up to five
+seconds) and an optional completion wait. It contains no text. It does not
+prove byte delivery, reading, work starting or completion: the existing input
+writer can skip remaining input if its holder link disappears. Caller metadata
+is not authentication. The envelope's `terminal` is the recipient; filters match
+that recipient and `from` uses the existing address rules. Refused sends, keys,
+launch tasks and automatic parent notes produce no event. A recipient removed
+before observation is not reported. This is live observation, not history:
+snapshots, missed notifications and reconnections do not replay sends. Older
+emitting cores produce none; absence does not prove no send occurred.
 
 Terminals on machines this core added are in the same stream, addressed as
 seen from here (`rohan/t7`), in the same order and filters (`terminal`,
@@ -200,7 +214,12 @@ Unfiltered event subscribers receive changes as:
 
 There is no `terminal` on a doc event. Changes on an added machine arrive in
 the same stream with `machine: "rohan"` (this core's name for it). Terminal,
-parent and label filters exclude doc events. The event carries no value;
+parent and label filters exclude doc events. A subscription may also name the
+documents it wants — `docs: ["name", "prefix*"]`, where a name ending in `*`
+is a prefix — and hears theirs; naming narrows, as it does in every other
+dimension. Naming documents alone gives an empty terminal list in the initial
+snapshot and every `missed` snapshot. Naming documents and terminal filters
+receives both kinds of events. The event carries no value;
 call `doc.get` to read it, using `on` for another machine.
 
 Subscribe before reading. Read documents after subscribing or reconnecting,
@@ -208,7 +227,7 @@ a `missed` notification, or a remote machine reconnect: snapshots contain
 terminals only, not documents, and changes while disconnected are not replayed.
 A remote stream's `missed`, and each successful establishment of its event
 subscription (including the first connection), are reported locally as `missed`
-to unfiltered subscribers, using the local sequence. Refetch documents on all
+to unfiltered and document subscribers, using the local sequence. Refetch documents on all
 watched machines after it.
 
 ## Status

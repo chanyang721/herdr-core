@@ -25,13 +25,13 @@ struct Term {
     cols: u16,
     rows: u16,
     tail: VecDeque<u8>,
+    raw_offset: u64,
+    saved_offset: u64,
     exit: Option<Exit>,
     reader_done: bool,
     /// Since when its output could drain; None while its reader waits for a
     /// core that fell behind. An exit waits for its output from then on.
     drains_since: Option<Instant>,
-    /// Its `HC_SCOPE` token: what it started carries it too.
-    scope: Option<String>,
 }
 
 /// The connected core. Frames go out through its own writer thread: a core
@@ -77,6 +77,7 @@ struct State {
 }
 
 struct Holder {
+    login_session: Option<platform::LoginSession>,
     state: Mutex<State>,
     changed: Condvar,
     instance: String,
@@ -85,12 +86,13 @@ struct Holder {
     socket: std::path::PathBuf,
     /// A newer build took over: exit once the last terminal is gone.
     draining: std::sync::atomic::AtomicBool,
-    /// Sweeps still ending what a finished program left behind.
-    sweeps: std::sync::atomic::AtomicUsize,
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
 pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
+    let login_session = platform::login_session();
+    platform::prepare_holder();
+    platform::raise_nofile_limit();
     let paths = Paths::from_env().map_err(|e| io::Error::other(e.message))?;
     paths.create_dirs()?;
     // A taken path means another holder lives there; a stale file is removed by the core.
@@ -100,6 +102,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         .and_then(|v| v.parse().ok())
         .map_or(Duration::from_secs(3), Duration::from_millis);
     let holder = Arc::new(Holder {
+        login_session,
         state: Mutex::new(State {
             terms: HashMap::new(),
             core: None,
@@ -114,7 +117,6 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         paths,
         socket,
         draining: Default::default(),
-        sweeps: Default::default(),
     });
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
@@ -123,7 +125,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         let stream = stream?;
         std::thread::spawn(move || {
             if let Err(e) = holder.serve(stream) {
-                eprintln!("holder: core connection: {e}");
+                let _ = writeln!(io::stderr(), "holder: core connection: {e}");
             }
         });
     }
@@ -133,27 +135,7 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
 impl Holder {
     fn exit(&self) -> ! {
         platform::remove_endpoint(&self.socket);
-        // Never leave with leftovers still being ended: nobody else would.
-        self.wait_for_sweeps();
         std::process::exit(0);
-    }
-
-    fn wait_for_sweeps(&self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self.sweeps.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    /// Ends everything carrying `scope`, in the background.
-    fn sweep(self: &Arc<Self>, scope: Option<String>) {
-        let Some(scope) = scope else { return };
-        self.sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let holder = self.clone();
-        std::thread::spawn(move || {
-            crate::sweep::sweep(&[scope]);
-            holder.sweeps.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
     }
 
     fn exit_if_drained(&self) {
@@ -203,7 +185,7 @@ impl Holder {
     }
 
     fn serve(self: &Arc<Self>, mut stream: Stream) -> io::Result<()> {
-        match proto::read(&mut stream)? {
+        let hello = match proto::read(&mut stream)? {
             Some((proto::HELLO, _, payload)) => proto::parse::<proto::Hello>(&payload)?,
             _ => return Ok(()),
         };
@@ -215,24 +197,43 @@ impl Holder {
             st.generation += 1;
             let mut ids: Vec<u32> = st.terms.keys().copied().collect();
             ids.sort();
+            let legacy_handover = !hello.tail_offsets && st.previous == "handover";
+            let tail_start = |t: &Term| {
+                if legacy_handover {
+                    t.saved_offset.saturating_sub(t.raw_offset).min(t.tail.len() as u64) as usize
+                } else {
+                    0
+                }
+            };
             let welcome = proto::Welcome {
                 version: proto::VERSION,
                 instance: self.instance.clone(),
                 pid: std::process::id(),
                 build: crate::client::build_id(),
+                login_session: self.login_session,
+                draining: self.draining.load(std::sync::atomic::Ordering::SeqCst),
                 previous: st.previous.into(),
                 terminals: ids
                     .iter()
                     .map(|id| {
                         let t = &st.terms[id];
-                        HeldTerminal { id: *id, pid: t.pid, cols: t.cols, rows: t.rows, exit: t.exit }
+                        HeldTerminal {
+                            id: *id,
+                            pid: t.pid,
+                            cols: t.cols,
+                            rows: t.rows,
+                            exit: t.exit,
+                            raw_offset: t.raw_offset + tail_start(t) as u64,
+                            saved_offset: t.saved_offset,
+                        }
                     })
                     .collect(),
             };
             let mut out = proto::json_frame(proto::WELCOME, 0, &welcome);
             for id in &ids {
-                let (a, b) = st.terms[id].tail.as_slices();
-                out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()));
+                let t = &st.terms[id];
+                let (a, b) = t.tail.as_slices();
+                out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()[tail_start(t)..]));
             }
             let (frames, queued) = std::sync::mpsc::channel();
             let backlog = Arc::new(Backlog { bytes: Mutex::new(Some(0)), changed: Condvar::new() });
@@ -284,11 +285,10 @@ impl Holder {
                     self.to_core(&mut st, &proto::json_frame(proto::FOREGROUND_IS, id, &proto::Foreground { pgid }));
                 }
                 proto::RELEASE => {
-                    if let Some(t) = self.lock().terms.remove(&id)
-                        && !t.reader_done
-                    {
-                        // Leftover background jobs still hold the PTY: hang them up.
-                        t.pty.hang_up(t.pid);
+                    if let Some(t) = self.lock().terms.remove(&id) {
+                        // Leftover jobs may still hold the PTY (or, on macOS,
+                        // survive after XNU revokes the PTY on leader exit).
+                        t.pty.hang_up(t.pid, !t.reader_done);
                     }
                     self.exit_if_drained();
                 }
@@ -304,17 +304,16 @@ impl Holder {
                         return Ok(());
                     }
                     if mode == Goodbye::Handover {
-                        // The core saved screens up to here; the next one replays only what follows.
-                        st.terms.values_mut().for_each(|t| t.tail.clear());
+                        // The core saves screens up to here. Keep the covered bytes too:
+                        // a crash before the next snapshot still needs them for recovery.
+                        st.terms.values_mut().for_each(|t| t.saved_offset = t.raw_offset + t.tail.len() as u64);
                     }
                     if mode == Goodbye::Shutdown {
-                        // Whatever the core's stop missed (started since, or hiding) ends
-                        // here, before the goodbye: the stop returns when all is gone.
-                        let scopes: Vec<Option<String>> = st.terms.values().map(|t| t.scope.clone()).collect();
-                        drop(st);
-                        scopes.into_iter().for_each(|scope| self.sweep(scope));
-                        self.wait_for_sweeps();
-                        let mut st = self.lock();
+                        // A spawn may have completed after the core gave up waiting.
+                        // End its program and foreground job, not detached descendants.
+                        for t in st.terms.values().filter(|t| t.exit.is_none()) {
+                            t.pty.signal(t.pid, crate::platform::signal::KILL);
+                        }
                         self.to_core(&mut st, &proto::frame(proto::BYE, 0, &[]));
                         let backlog = st.core.as_ref().map(|c| c.backlog.clone());
                         drop(st);
@@ -339,12 +338,20 @@ impl Holder {
             let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
             return self.to_core(&mut st, &frame);
         }
+        if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
+            let frame = proto::json_frame(
+                proto::SPAWN_FAILED,
+                id,
+                &proto::SpawnFailed { error: "holder is draining; start a terminal through the current core".into() },
+            );
+            return self.to_core(&mut st, &frame);
+        }
         let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
             .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
                 let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
-                eprintln!("holder: {}: {error}", crate::terminals::address(id));
+                let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
                 proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
             }
             Ok((reader, mut writer, pty, child)) => {
@@ -366,16 +373,16 @@ impl Holder {
                         cols: spec.cols,
                         rows: spec.rows,
                         tail: VecDeque::new(),
+                        raw_offset: 0,
+                        saved_offset: 0,
                         exit: None,
                         reader_done: false,
                         drains_since: Some(Instant::now()),
-                        scope: spec.env.get(crate::sweep::VAR).cloned(),
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
-                let scope = spec.env.get(crate::sweep::VAR).cloned();
                 std::thread::spawn(move || holder.pump(id, reader));
-                std::thread::spawn(move || waiter.reap(id, child, scope));
+                std::thread::spawn(move || waiter.reap(id, child));
                 proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
             }
         };
@@ -397,6 +404,7 @@ impl Holder {
             t.tail.extend(&buf[..n]);
             let excess = t.tail.len().saturating_sub(TAIL_BYTES);
             t.tail.drain(..excess);
+            t.raw_offset += excess as u64;
             self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, &buf[..n]));
             // A core that falls behind slows its programs, as a PTY nobody reads would.
             let Some(backlog) = st.core.as_ref().map(|c| c.backlog.clone()).filter(|b| b.over(BACKLOG_BYTES)) else {
@@ -417,24 +425,15 @@ impl Holder {
     }
 
     /// The exit code comes from here, after the last output has been forwarded.
-    /// `scope` is its own copy: the terminal may be released (forgotten) first.
-    fn reap(self: &Arc<Self>, id: u32, mut child: Process, scope: Option<String>) {
+    fn reap(self: &Arc<Self>, id: u32, mut child: Process) {
         let (code, signal) = match platform::wait(&mut child) {
             Ok(ended) => ended,
             Err(e) => {
-                eprintln!("holder: wait {}: {e}", crate::terminals::address(id));
+                let _ = writeln!(io::stderr(), "holder: wait {}: {e}", crate::terminals::address(id));
                 return;
             }
         };
         let exit = Exit { code, signal };
-        // The terminal lived exactly as long as its program: what it left behind
-        // goes too, before the exit is reported. If we die first, the core still
-        // sees it live and ends what carries its scope itself.
-        if let Some(scope) = scope {
-            self.sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            crate::sweep::sweep(&[scope]);
-            self.sweeps.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        }
         let exited = Instant::now();
         let mut st = self.lock();
         while let Some(t) = st.terms.get(&id).filter(|t| !t.reader_done) {
@@ -476,8 +475,12 @@ impl Holder {
             st.restarts.push(now);
             st.core_left = now;
             drop(st);
-            if let Err(e) = crate::client::spawn_core(&self.paths) {
-                eprintln!("holder: cannot start core: {e:?}");
+            if !platform::holder_can_start_core(self.login_session) {
+                let _ = writeln!(io::stderr(), "holder: original GUI login unavailable; waiting for a fresh launcher");
+                continue;
+            }
+            if let Err(e) = crate::client::spawn_core(&self.paths, false) {
+                let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}");
             }
         }
     }
