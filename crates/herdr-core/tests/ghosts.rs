@@ -1,5 +1,5 @@
-//! No process outlives its terminal: not the program, not what it started,
-//! not even when it hides in its own session (as agents' tool shells do).
+//! Normal terminal ends spare detached programs; losing the holder still
+//! cleans up its abandoned programs, including those ignoring hangup.
 
 #![cfg(unix)] // Windows: tests/windows.rs
 
@@ -51,24 +51,223 @@ fn run(s: &Session, script: &str) -> String {
 }
 
 #[test]
-fn kill_ends_what_the_program_started_too() {
+fn kill_spares_programs_that_ignore_hangup() {
     let s = Session::new();
     let script = format!("{} {} sleep 300", stubborn(&s, "same", false), stubborn(&s, "detached", true));
     let t = run(&s, &script);
     let pids = started(&s, &["same", "detached"]);
+    let survivors = Survivors(pids);
+    s.json(&["kill", &t]);
+    assert!(survivors.0.iter().all(|p| running(*p)), "a detached program was killed");
+}
+
+#[test]
+fn kill_wakes_stopped_foreground_job_after_foreground_poll() {
+    let mut s = Session::new();
+    s.env.push(("HC_FOREGROUND_MS".into(), "10".into()));
+    let helper = s.root.join("stopped_fg_poll.py");
+    let pid_file = s.root.join("stopped-fg-poll");
+    // Mimic an interactive shell whose foreground job (in its own process group)
+    // catches SIGHUP and stops before the shell exits after reclaiming the PTY.
+    // Double-forking orphans the job's process group up front so the shell's
+    // later exit does not trigger the kernel's orphaned-pgrp SIGHUP+SIGCONT,
+    // and SIGSTOP stops the job deterministically before teardown runs.
+    std::fs::write(
+        &helper,
+        r#"import os, signal, sys, time
+
+pid_file = sys.argv[1]
+r_fd, w_fd = os.pipe()
+c_r, c_w = os.pipe()
+mid = os.fork()
+if mid == 0:
+    os.close(r_fd)
+    os.close(w_fd)
+    child = os.fork()
+    if child == 0:
+        os.close(c_r)
+        os.setpgid(0, 0)
+        got_hup = []
+        signal.signal(signal.SIGHUP, lambda *_: got_hup.append(1))
+        os.write(c_w, str(os.getpid()).encode())
+        os.close(c_w)
+        while not got_hup:
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGSTOP)
+        os._exit(0)
+    os.close(c_r)
+    os.close(c_w)
+    os._exit(0)
+os.close(c_w)
+os.waitpid(mid, 0)
+child = int(os.read(c_r, 32).decode())
+os.close(c_r)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+try:
+    os.setpgid(child, child)
+except OSError:
+    pass
+os.tcsetpgrp(0, child)
+def on_hup(*_):
+    try:
+        os.tcsetpgrp(0, os.getpid())
+    except OSError:
+        pass
+    time.sleep(0.1)
+    os._exit(0)
+signal.signal(signal.SIGHUP, on_hup)
+with open(pid_file, "w") as f:
+    f.write(str(child))
+os.read(r_fd, 1)
+"#,
+    )
+    .unwrap();
+    let t = run(&s, &format!("exec python3 {helper:?} {pid_file:?}"));
+    let pids = started(&s, &["stopped-fg-poll"]);
+    let _cleanup = Survivors(pids.clone());
     s.json(&["kill", &t]);
     gone(&pids);
 }
 
 #[test]
-fn leftovers_end_when_the_program_exits_on_its_own() {
+fn kill_escalation_spares_former_foreground_job_ignoring_hangup() {
+    let mut s = Session::new();
+    s.env.push(("HC_FOREGROUND_MS".into(), "60000".into()));
+    let helper = s.root.join("turnover_fg.py");
+    let pid_file = s.root.join("turnover-fg");
+    std::fs::write(
+        &helper,
+        r#"import os, signal, sys, time
+
+pid_file = sys.argv[1]
+r_fd, w_fd = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(w_fd)
+    os.setpgid(0, 0)
+    os.read(r_fd, 1)
+    os.close(r_fd)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with open(pid_file, "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(300)
+else:
+    os.close(r_fd)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    try:
+        os.setpgid(child, child)
+    except OSError:
+        pass
+    os.tcsetpgrp(0, child)
+    os.close(w_fd)
+    def on_hup(*_):
+        try:
+            os.tcsetpgrp(0, os.getpid())
+        except OSError:
+            pass
+        time.sleep(300)
+    signal.signal(signal.SIGHUP, on_hup)
+    os.waitpid(child, 0)
+"#,
+    )
+    .unwrap();
+    let t = run(&s, &format!("exec python3 {helper:?} {pid_file:?}"));
+    let pids = started(&s, &["turnover-fg"]);
+    let survivors = Survivors(pids);
+    s.json(&["kill", &t]);
+    assert!(survivors.0.iter().all(|p| running(*p)), "escalation killed a former foreground job that ignores hangup");
+}
+
+#[test]
+fn detached_programs_survive_a_normal_exit() {
     let s = Session::new();
     let script = format!("{} {} sleep 0.3", stubborn(&s, "same", false), stubborn(&s, "detached", true));
     let t = run(&s, &script);
     let pids = started(&s, &["same", "detached"]);
+    let survivors = Survivors(pids);
     wait_until("finished", || s.json(&["get", &t])["state"] == "finished");
-    // Already gone when it says finished: a holder dying now can't leave them behind.
-    assert!(!pids.iter().any(|p| running(*p)), "finished while what it started still runs");
+    assert!(survivors.0.iter().all(|p| running(*p)), "a detached program was killed");
+}
+
+struct Survivors(Vec<i64>);
+
+impl Drop for Survivors {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        gone(&self.0);
+    }
+}
+
+#[test]
+fn kept_recovery_does_not_sweep_after_a_normal_stop() {
+    let s = Session::new();
+    let script = format!("{} sleep 300", stubborn(&s, "detached", true));
+    s.json(&["run", "--bg", "--keep", "sh", "-c", &script]);
+    let survivors = Survivors(started(&s, &["detached"]));
+    s.json(&["server", "stop"]);
+    assert!(survivors.0.iter().all(|p| running(*p)), "stop killed a detached program");
+    s.json(&["server", "status"]);
+    s.json(&["server", "restart"]);
+    assert!(survivors.0.iter().all(|p| running(*p)), "recovery killed a detached program");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn closing_detached_terminals_releases_the_holders_pty_masters() {
+    let s = Session::new();
+    let warm = run(&s, "true");
+    wait_until("warm terminal ended", || s.json(&["get", &warm])["state"] == "finished");
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_u64().unwrap();
+    let masters = || {
+        std::fs::read_dir(format!("/proc/{holder}/fd"))
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|path| path.ends_with("ptmx"))
+            .count()
+    };
+    wait_until("warm PTY released", || masters() == 0);
+    eprintln!("holder {holder}: before closing detached terminals, {} PTY masters", masters());
+    let mut survivors = Survivors(Vec::new());
+    for i in 0..3 {
+        let file = format!("detached-{i}");
+        let t = run(&s, &format!("{} exec sleep 300", stubborn(&s, &file, true)));
+        survivors.0.extend(started(&s, &[&file]));
+        s.json(&["kill", &t]);
+    }
+    assert!(survivors.0.iter().all(|p| running(*p)), "a detached program was killed");
+    wait_until("closed terminals released every PTY master", || masters() == 0);
+    eprintln!("holder {holder}: after closing three detached terminals, {} PTY masters", masters());
+}
+
+#[test]
+fn a_replacement_whose_holder_was_lost_is_recovered_and_cleaned_up() {
+    let s = Session::new();
+    let t = s.json(&["run", "--bg", "--keep", "sleep", "300"])["address"].as_str().unwrap().to_string();
+    s.json(&["server", "stop"]);
+    // What a crash leaves: a holder had claimed the replacement program but
+    // never reported it started, and something it launched is still running.
+    let path = s.root.join("state/herdr-core/test/terminals.json");
+    let mut reg: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let token = format!("0-replacement-{}", std::process::id());
+    let rec = reg["terminals"].as_object_mut().unwrap().values_mut().next().unwrap();
+    rec["pid"] = serde_json::Value::Null;
+    rec["reason"] = "server_stop".into();
+    rec["holder"] = "a-holder-that-is-gone".into();
+    rec["scope"] = token.clone().into();
+    std::fs::write(&path, serde_json::to_vec(&reg).unwrap()).unwrap();
+    let launched = std::process::Command::new("sh")
+        .args(["-c", &format!("{} &", python(&s, "left", false, false))])
+        .env("HC_SCOPE", &token)
+        .status()
+        .unwrap();
+    assert!(launched.success());
+    let left = started(&s, &["left"]);
+    s.json(&["server", "status"]);
+    gone(&left);
+    wait_until("the kept terminal got a new shell", || get(&s, &t)["pid"].is_number());
 }
 
 #[test]
@@ -76,9 +275,20 @@ fn a_lost_holder_takes_its_programs_with_it() {
     let s = Session::new();
     let t = run(&s, &format!("{} exec {}", stubborn(&s, "detached", true), python(&s, "leader", false, false)));
     let pids = started(&s, &["leader", "detached"]);
-    let holder = s.json(&["server", "status"])["holder"]["pid"].as_i64().unwrap();
-    unsafe { libc::kill(holder as i32, libc::SIGKILL) };
+    let holder = s.json(&["server", "status"])["holder"].clone();
+    let pid = holder["pid"].as_i64().unwrap();
+    let instance = holder["instance"].as_str().unwrap();
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     wait_until("holder lost", || s.json(&["get", &t])["reason"] == "holder_lost");
+    let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+    let prefix = format!("core: holder pid={pid} instance={instance}: ");
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with(&prefix) && line.ends_with(", live terminals lost=1, unexpected"))
+            .count(),
+        1,
+        "{log}"
+    );
     gone(&pids);
 }
 
@@ -112,11 +322,9 @@ fn a_holder_dying_during_stop_still_has_its_programs_ended_before_stop_returns()
 #[test]
 fn a_terminal_that_started_another_hc_session_does_not_take_it_down() {
     let s = Session::new();
-    // An agent that runs hc for another session: that session's core is not the agent's.
-    // Its hc ignores hangup and terminate, so it lives until the KILL step.
-    let inner = format!("trap '' HUP TERM; HC_SESSION=inner {} events", s.bin.display());
-    let t = run(&s, &format!("({inner}) & {}", python(&s, "leader", false, false)));
-    started(&s, &["leader"]);
+    // Ending a terminal's own job must not take down the core that job started.
+    let inner = format!("HC_SESSION=inner {} events", s.bin.display());
+    let t = run(&s, &format!("({inner}) & exec sleep 300"));
     let mut status = s.cmd();
     status.env("HC_SESSION", "inner").args(["server", "status"]);
     wait_until("inner core", || status.output().unwrap().status.success());
