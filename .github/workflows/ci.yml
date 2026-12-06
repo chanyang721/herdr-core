@@ -75,8 +75,8 @@ jobs:
       # go unassigned, and an unassigned job fails the whole run.
       matrix:
         include: ${{ fromJSON(github.repository_owner != 'herdrdev' && github.event_name != 'workflow_dispatch'
-          && '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4},{"os":"windows","runner":"windows-2025","target":"x86_64-pc-windows-msvc","threads":2}]'
-          || '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4},{"os":"macos","runner":"macos-15","target":"aarch64-apple-darwin","threads":2},{"os":"windows","runner":"windows-2025","target":"x86_64-pc-windows-msvc","threads":2}]') }}
+          && '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4},{"os":"windows","runner":"windows-2022","target":"x86_64-pc-windows-msvc","threads":2}]'
+          || '[{"os":"linux","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","threads":4},{"os":"macos","runner":"macos-15","target":"aarch64-apple-darwin","threads":2},{"os":"windows","runner":"windows-2022","target":"x86_64-pc-windows-msvc","threads":2}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
