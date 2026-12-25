@@ -21,12 +21,23 @@ pub struct SinceRead {
     pub discontinuous: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnsiState {
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
 struct TerminalRing {
     generation: u64,
     base_offset: u64,
     end_offset: u64,
     buf: VecDeque<u8>,
     held: Vec<u8>,
+    ansi: AnsiState,
+    ansi_len: usize,
     last_touch: u64,
 }
 
@@ -38,11 +49,79 @@ impl TerminalRing {
             end_offset: base_offset,
             buf: VecDeque::new(),
             held: Vec::new(),
+            ansi: AnsiState::Normal,
+            ansi_len: 0,
             last_touch: touch,
         }
     }
 
-    /// Drops at least `need` bytes from the front, stopping on a valid UTF-8 boundary.
+    /// Strips escape sequences incrementally across arbitrary chunk boundaries and keeps UTF-8 whole.
+    fn decode_chunk(&mut self, raw: &[u8]) -> String {
+        self.held.extend_from_slice(raw);
+        let open = |at: usize| {
+            std::str::from_utf8(&self.held[at..])
+                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+        };
+        let at = (self.held.len().saturating_sub(3)..self.held.len())
+            .find(|at| open(*at))
+            .unwrap_or(self.held.len());
+        let rest = self.held.split_off(at);
+        let text = String::from_utf8_lossy(&self.held).into_owned();
+        self.held = rest;
+
+        let mut out = String::with_capacity(text.len());
+        const MAX_ESC_CHARS: usize = 256;
+        for c in text.chars() {
+            match self.ansi {
+                AnsiState::Normal => {
+                    if c == '\x1b' {
+                        self.ansi = AnsiState::Esc;
+                        self.ansi_len = 0;
+                    } else if !c.is_control() || c == '\n' {
+                        out.push(c);
+                    }
+                }
+                AnsiState::Esc => {
+                    self.ansi = match c {
+                        '[' => AnsiState::Csi,
+                        ']' | 'P' | '_' => AnsiState::Osc,
+                        _ => AnsiState::Normal,
+                    };
+                    self.ansi_len = 0;
+                }
+                AnsiState::Csi => {
+                    self.ansi_len += 1;
+                    if ('@'..='~').contains(&c) || self.ansi_len >= MAX_ESC_CHARS {
+                        self.ansi = AnsiState::Normal;
+                        self.ansi_len = 0;
+                    }
+                }
+                AnsiState::Osc => {
+                    self.ansi_len += 1;
+                    if c == '\x07' || self.ansi_len >= MAX_ESC_CHARS {
+                        self.ansi = AnsiState::Normal;
+                        self.ansi_len = 0;
+                    } else if c == '\x1b' {
+                        self.ansi = AnsiState::OscEsc;
+                    }
+                }
+                AnsiState::OscEsc => {
+                    if c == '\\' {
+                        self.ansi = AnsiState::Normal;
+                        self.ansi_len = 0;
+                    } else if c == '\x1b' {
+                        self.ansi = AnsiState::OscEsc;
+                    } else {
+                        self.ansi = AnsiState::Osc;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Drops at least `need` bytes from the front, stopping on a valid UTF-8 boundary,
+    /// and shrinks backing storage when largely empty so global LRU caps free heap memory.
     fn evict_front(&mut self, need: usize) -> usize {
         if need == 0 || self.buf.is_empty() {
             return 0;
@@ -53,6 +132,14 @@ impl TerminalRing {
             drop_n += 1;
         }
         self.buf.drain(..drop_n);
+        if self.buf.is_empty() {
+            self.buf = VecDeque::new();
+        } else {
+            let target = self.buf.len().saturating_mul(2).max(4096);
+            if self.buf.capacity() > target.saturating_mul(2) {
+                self.buf.shrink_to(target);
+            }
+        }
         self.base_offset = self.base_offset.saturating_add(drop_n as u64);
         drop_n
     }
@@ -144,7 +231,7 @@ impl OutputRing {
         let (added, evicted_local) = {
             let ring = self.ensure(id);
             ring.last_touch = touch;
-            let text = crate::wait::text_of(&mut ring.held, raw_bytes);
+            let text = ring.decode_chunk(raw_bytes);
             if text.is_empty() {
                 return;
             }
@@ -170,7 +257,7 @@ impl OutputRing {
         let touch = self.bump_touch();
         let mut ring = TerminalRing::new(generation, raw_offset, touch);
         if !tail.is_empty() {
-            let text = crate::wait::text_of(&mut ring.held, tail);
+            let text = ring.decode_chunk(tail);
             let bytes = text.as_bytes();
             ring.buf.extend(bytes);
             ring.end_offset = ring.end_offset.saturating_add(bytes.len() as u64);
@@ -339,6 +426,28 @@ mod tests {
         let mut store = OutputRing::default();
         assert!(store.read_since(1, "not-a-cursor").is_err());
         assert!(store.read_since(1, "bad!epoch.1:0").is_err());
+    }
+
+    #[test]
+    fn split_ansi_sequences_across_chunks_never_leak_and_eviction_releases_capacity() {
+        let mut store = OutputRing::with_limits(512 * 1024, 512 * 1024);
+        let c0 = store.cursor(1);
+        store.push(1, b"pre\x1b");
+        store.push(1, b"[38;5;196");
+        store.push(1, b"mMID\x1b]2;ti");
+        store.push(1, b"tle\x1b");
+        store.push(1, b"\\post\n");
+        let r = store.read_since(1, &c0).unwrap();
+        assert_eq!(r.text, "preMIDpost\n");
+
+        // Grow terminal 1 to ~64KiB, then evict it completely via terminal 2 under a 64KiB global cap.
+        let mut cap_store = OutputRing::with_limits(64 * 1024, 64 * 1024);
+        cap_store.push(1, &vec![b'a'; 64 * 1024]);
+        let before_cap = cap_store.rings[&1].buf.capacity();
+        assert!(before_cap >= 64 * 1024);
+        cap_store.push(2, &vec![b'b'; 64 * 1024]);
+        assert_eq!(cap_store.rings[&1].buf.len(), 0);
+        assert_eq!(cap_store.rings[&1].buf.capacity(), 0, "evicted empty ring must release heap capacity");
     }
 
     #[test]
