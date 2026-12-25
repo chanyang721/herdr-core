@@ -385,7 +385,7 @@ impl Core {
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
         }
-        st.followups.withdraw_terminal(id);
+        st.followups.withdraw_terminal(id, true);
         st.reg.finish(id, exit.code, exit.signal, reason, now_ms());
         let finished_ms = st.reg.terminals.get(&id).and_then(|t| t.finished_ms);
         let end = serde_json::json!({"reason": reason, "exit_code": exit.code, "signal": exit.signal, "finished_ms": finished_ms});

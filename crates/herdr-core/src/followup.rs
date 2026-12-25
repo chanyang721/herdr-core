@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_QUEUED_PER_TERMINAL: usize = 64;
-const MAX_DEDUP_PER_TERMINAL: usize = 256;
+const MAX_RECORDS_PER_TERMINAL: usize = 256;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 #[derive(Clone, Debug)]
@@ -45,14 +45,17 @@ pub struct Store {
     generations: HashMap<u32, u64>,
     queues: HashMap<u32, VecDeque<QueuedItem>>,
     tasks: HashSet<u32>,
-    /// Generation + turn at which delivery became `uncertain` or `started` was
-    /// unconfirmed: holds subsequent queued follow-ups until the terminal
-    /// advances past `turn` or bumps generation.
-    held: HashMap<u32, (u64, u64)>,
+    /// Turn at which delivery became `uncertain` or `started` was unconfirmed:
+    /// holds subsequent queued follow-ups (across interrupt-bumped generations
+    /// too) until the terminal advances past `turn` or exits/restarts.
+    held: HashMap<u32, u64>,
     records: HashMap<String, Record>,
+    /// Bounded FIFO of all record ids per terminal (including keyless entries).
+    record_order: HashMap<u32, VecDeque<String>>,
     /// `(terminal_id, generation, canonical_sender, key) -> message_id`.
     dedup: HashMap<(u32, u64, String, String), String>,
-    dedup_order: HashMap<u32, VecDeque<(u64, String, String)>>,
+    /// Reverse lookup `message_id -> dedup key` so record eviction cleans dedup too.
+    dedup_by_id: HashMap<String, (u32, u64, String, String)>,
 }
 
 impl Store {
@@ -61,11 +64,14 @@ impl Store {
     }
 
     /// Bumps the terminal's generation and withdraws all queued follow-ups.
-    /// Called on terminal finish/loss and on `interrupt`.
-    pub fn withdraw_terminal(&mut self, id: u32) -> usize {
+    /// `clear_hold` is true when the program finished/restarted (input buffer
+    /// is gone) and false on `interrupt` (pasted text may remain in the buffer).
+    pub fn withdraw_terminal(&mut self, id: u32, clear_hold: bool) -> usize {
         let next = self.generation(id).saturating_add(1);
         self.generations.insert(id, next);
-        self.held.remove(&id);
+        if clear_hold {
+            self.held.remove(&id);
+        }
         let Some(queue) = self.queues.remove(&id) else {
             return 0;
         };
@@ -82,23 +88,26 @@ impl Store {
 
     /// Cleans up all state for a removed terminal.
     pub fn forget_terminal(&mut self, id: u32) {
-        self.withdraw_terminal(id);
+        self.withdraw_terminal(id, true);
         self.generations.remove(&id);
         self.tasks.remove(&id);
-        self.records.retain(|_, rec| rec.terminal != id);
-        if let Some(keys) = self.dedup_order.remove(&id) {
-            for (generation, sender, key) in keys {
-                self.dedup.remove(&(id, generation, sender, key));
+        if let Some(ids) = self.record_order.remove(&id) {
+            for message_id in ids {
+                self.records.remove(&message_id);
+                if let Some(key) = self.dedup_by_id.remove(&message_id) {
+                    self.dedup.remove(&key);
+                }
             }
         }
+        self.records.retain(|_, rec| rec.terminal != id);
     }
 
-    fn is_held(&self, id: u32, generation: u64, current_turn: u64) -> bool {
-        self.held.get(&id).is_some_and(|&(held_gen, held_turn)| held_gen == generation && current_turn <= held_turn)
+    fn is_held(&self, id: u32, current_turn: u64) -> bool {
+        self.held.get(&id).is_some_and(|&held_turn| current_turn <= held_turn)
     }
 
-    fn hold(&mut self, id: u32, generation: u64, turn: u64) {
-        self.held.insert(id, (generation, turn));
+    fn hold(&mut self, id: u32, turn: u64) {
+        self.held.entry(id).and_modify(|t| *t = (*t).max(turn)).or_insert(turn);
     }
 
     fn queue_position(&self, id: u32, message_id: &str) -> Option<usize> {
@@ -121,18 +130,27 @@ impl Store {
         }
     }
 
-    fn insert_dedup(&mut self, id: u32, generation: u64, sender: String, key: String, message_id: String) {
-        self.dedup.insert((id, generation, sender.clone(), key.clone()), message_id);
-        let order = self.dedup_order.entry(id).or_default();
-        order.push_back((generation, sender, key));
-        while order.len() > MAX_DEDUP_PER_TERMINAL {
-            if let Some((old_gen, old_sender, old_key)) = order.pop_front()
-                && let Some(old_id) = self.dedup.remove(&(id, old_gen, old_sender, old_key))
-            {
-                let still_queued = self.queues.get(&id).is_some_and(|q| q.iter().any(|it| it.message_id == old_id));
-                if !still_queued {
-                    self.records.remove(&old_id);
-                }
+    fn insert_record(&mut self, id: u32, message_id: String, record: Record, dedup_key: Option<(u64, String, String)>) {
+        self.records.insert(message_id.clone(), record);
+        if let Some((generation, sender, key)) = dedup_key {
+            let full_key = (id, generation, sender, key);
+            self.dedup.insert(full_key.clone(), message_id.clone());
+            self.dedup_by_id.insert(message_id.clone(), full_key);
+        }
+        let order = self.record_order.entry(id).or_default();
+        order.push_back(message_id);
+        let mut attempts = order.len();
+        while order.len() > MAX_RECORDS_PER_TERMINAL && attempts > 0 {
+            attempts -= 1;
+            let Some(old_id) = order.pop_front() else { break };
+            let still_queued = self.queues.get(&id).is_some_and(|q| q.iter().any(|it| it.message_id == old_id));
+            if still_queued {
+                order.push_back(old_id);
+                continue;
+            }
+            self.records.remove(&old_id);
+            if let Some(full_key) = self.dedup_by_id.remove(&old_id) {
+                self.dedup.remove(&full_key);
             }
         }
     }
@@ -197,6 +215,11 @@ impl Core {
                 ));
             }
             t.check_program()?;
+            if let Some(ref submit_key) = t.submit
+                && let Some(screen) = st.screens.get(&id)
+            {
+                let _ = crate::keys::encode(screen, submit_key)?;
+            }
             (state_word(t), t.turn)
         };
         let generation = st.followups.generation(id);
@@ -214,7 +237,8 @@ impl Core {
             ));
         }
         let message_id = crate::platform::random_hex();
-        st.followups.records.insert(
+        st.followups.insert_record(
+            id,
             message_id.clone(),
             Record {
                 terminal: id,
@@ -224,10 +248,8 @@ impl Core {
                 turn,
                 started: None,
             },
+            key.map(|k| (generation, sender, k)),
         );
-        if let Some(k) = key {
-            st.followups.insert_dedup(id, generation, sender, k, message_id.clone());
-        }
         st.followups.queues.entry(id).or_default().push_back(QueuedItem {
             message_id: message_id.clone(),
             text: tagged,
@@ -270,7 +292,7 @@ impl Core {
                         continue;
                     }
                     let t = live.expect("checked live");
-                    if st.followups.is_held(id, front.generation, t.turn) {
+                    if st.followups.is_held(id, t.turn) {
                         break None;
                     }
                     if ready_for_followup(t, front.force) {
@@ -293,8 +315,7 @@ impl Core {
                         None => true,
                         Some(t) => {
                             cur_gen != front.generation
-                                || (!st.followups.is_held(id, front.generation, t.turn)
-                                    && ready_for_followup(t, front.force))
+                                || (!st.followups.is_held(id, t.turn) && ready_for_followup(t, front.force))
                         }
                     }
                 };
@@ -338,7 +359,7 @@ impl Core {
                     if !still_front || cur_gen != expected_gen {
                         return Ok((PrepareOutcome::Withdrawn, Vec::new()));
                     }
-                    if st.followups.is_held(id, expected_gen, t.turn) || !ready_for_followup(t, force) {
+                    if st.followups.is_held(id, t.turn) || !ready_for_followup(t, force) {
                         return Ok((PrepareOutcome::RetryWait, Vec::new()));
                     }
                     let screen = st.screens.get(&id).expect("live terminal has a screen");
@@ -373,25 +394,44 @@ impl Core {
                     }
                 }
                 Ok((PrepareOutcome::RetryWait, _)) => {
-                    // Terminal became busy/blocked/held while we waited for human draft;
-                    // keep item at the head of the queue and wait for next transition.
-                    self.changed.notified().await;
+                    // Register waiter BEFORE re-checking readiness so an idle
+                    // transition between prepare and await can never be missed.
+                    let notified = self.changed.notified();
+                    let wake_now = {
+                        let st = self.lock();
+                        let cur_gen = st.followups.generation(id);
+                        match st.reg.terminals.get(&id).filter(|t| t.is_live()) {
+                            None => true,
+                            Some(t) => {
+                                cur_gen != expected_gen
+                                    || (!st.followups.is_held(id, t.turn) && ready_for_followup(t, force))
+                            }
+                        }
+                    };
+                    if !wake_now {
+                        notified.await;
+                    }
                 }
                 Ok((PrepareOutcome::Proceed { status, turn, reported }, submitted)) => {
                     if !submitted {
                         // Interrupted/withdrawn AFTER paste and BEFORE Enter:
-                        // mark uncertain, never resend or press extra keys, hold subsequent items.
+                        // mark uncertain, never resend or press extra keys, and hold
+                        // subsequent items (even in the interrupt-bumped generation)
+                        // until the terminal advances past the current turn or exits.
                         let mut st = self.lock();
                         if st.followups.queues.get(&id).and_then(|q| q.front()).is_some_and(|f| f.message_id == message_id) {
                             st.followups.queues.get_mut(&id).unwrap().pop_front();
                         }
+                        let hold_turn = st.reg.terminals.get(&id).map_or(turn, |t| t.turn.max(turn));
                         if let Some(rec) = st.followups.records.get_mut(&message_id) {
                             rec.state = "uncertain";
                             rec.status = status;
                             rec.turn = turn;
                             rec.started = Some(false);
                         }
-                        st.followups.hold(id, expected_gen, turn);
+                        if st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+                            st.followups.hold(id, hold_turn);
+                        }
                         self.changed.notify_waiters();
                         continue;
                     }
@@ -439,17 +479,26 @@ impl Core {
                     // If `started` was not confirmed on a reporting agent, hold the next
                     // queued follow-up until the terminal advances past `turn`.
                     if reported && started != Some(true) {
-                        st.followups.hold(id, expected_gen, turn);
+                        st.followups.hold(id, turn);
                     }
                     self.changed.notify_waiters();
                 }
-                Err(_) => {
-                    // Terminal finished or unavailable before paste: withdraw if dead/gen changed.
+                Err(err) => {
+                    // Permanent prepare/config errors (e.g. invalid template submit key)
+                    // must not spin forever and block later items in the queue.
                     let retry_sleep = {
                         let mut st = self.lock();
                         let alive = st.reg.terminals.get(&id).is_some_and(|t| t.is_live());
                         if !alive || st.followups.generation(id) != expected_gen {
-                            st.followups.withdraw_terminal(id);
+                            st.followups.withdraw_terminal(id, !alive);
+                            false
+                        } else if err.kind != "unavailable" {
+                            if st.followups.queues.get(&id).and_then(|q| q.front()).is_some_and(|f| f.message_id == message_id) {
+                                st.followups.queues.get_mut(&id).unwrap().pop_front();
+                            }
+                            if let Some(rec) = st.followups.records.get_mut(&message_id) {
+                                rec.state = "failed";
+                            }
                             false
                         } else {
                             true
@@ -526,15 +575,16 @@ mod tests {
     }
 
     #[test]
-    fn store_dedup_generation_withdraw_and_unconfirmed_hold() {
+    fn store_dedup_generation_withdraw_hold_across_interrupt_and_record_cap() {
         let mut store = Store::default();
         assert_eq!(store.generation(7), 0);
 
-        store.records.insert(
+        store.insert_record(
+            7,
             "m1".into(),
             Record { terminal: 7, generation: 0, state: "queued", status: Some("working".into()), turn: 3, started: None },
+            Some((0, "t1".into(), "k1".into())),
         );
-        store.insert_dedup(7, 0, "t1".into(), "k1".into(), "m1".into());
         store.queues.entry(7).or_default().push_back(QueuedItem {
             message_id: "m1".into(),
             text: "hi".into(),
@@ -543,21 +593,36 @@ mod tests {
             generation: 0,
         });
 
-        // Unconfirmed hold blocks same generation until turn advances past held turn.
-        store.hold(7, 0, 3);
-        assert!(store.is_held(7, 0, 3));
-        assert!(!store.is_held(7, 0, 4));
-
-        // Withdraw bumps generation, marks queued item withdrawn, clears queue and hold.
-        let withdrawn = store.withdraw_terminal(7);
+        // Uncertain/unconfirmed hold persists across interrupt (clear_hold=false) so a new G+1
+        // message in the same turn cannot submit leftover pasted text until turn advances.
+        store.hold(7, 3);
+        assert!(store.is_held(7, 3));
+        let withdrawn = store.withdraw_terminal(7, false);
         assert_eq!(withdrawn, 1);
         assert_eq!(store.generation(7), 1);
         assert_eq!(store.records["m1"].state, "withdrawn");
         assert!(store.queues.get(&7).is_none());
-        assert!(!store.is_held(7, 0, 3));
-        // Old dedup key does not collide with new generation 1 or another sender.
+        assert!(store.is_held(7, 3), "interrupt must keep uncertain hold for the same turn");
+        assert!(!store.is_held(7, 4), "advancing turn releases the hold");
+
+        // Program finish/restart (clear_hold=true) clears the hold.
+        store.withdraw_terminal(7, true);
+        assert!(!store.is_held(7, 3));
+
+        // Old dedup key does not collide with new generation or another sender.
         assert!(!store.dedup.contains_key(&(7, 1, "t1".into(), "k1".into())));
         assert!(!store.dedup.contains_key(&(7, 0, "t2".into(), "k1".into())));
+
+        // Keyless records are bounded to MAX_RECORDS_PER_TERMINAL (no unbounded growth).
+        for i in 0..(MAX_RECORDS_PER_TERMINAL + 50) {
+            store.insert_record(
+                7,
+                format!("keyless-{i}"),
+                Record { terminal: 7, generation: 2, state: "delivered", status: None, turn: i as u64, started: None },
+                None,
+            );
+        }
+        assert!(store.records.len() <= MAX_RECORDS_PER_TERMINAL);
 
         store.forget_terminal(7);
         assert!(store.records.is_empty());
@@ -640,11 +705,23 @@ mod tests {
         // Stop-withdraw bumps generation and withdraws both queued items.
         {
             let mut st = core.lock();
-            let withdrawn = st.followups.withdraw_terminal(id);
+            let withdrawn = st.followups.withdraw_terminal(id, false);
             assert_eq!(withdrawn, 2);
             assert_eq!(st.followups.generation(id), 1);
             assert_eq!(st.followups.records[&first.message_id].state, "withdrawn");
             assert_eq!(st.followups.records[&second.message_id].state, "withdrawn");
+        }
+
+        // Invalid template submit key is rejected at enqueue instead of spinning forever.
+        {
+            let mut st = core.lock();
+            st.reg.terminals.get_mut(&id).unwrap().submit = Some("no-such-key-xyz".into());
+        }
+        let bad = core.enqueue_followup(id, &p);
+        assert_eq!(bad.err().map(|e| e.kind).as_deref(), Some("invalid_params"));
+        {
+            let mut st = core.lock();
+            st.reg.terminals.get_mut(&id).unwrap().submit = None;
         }
 
         // Same idempotency_key in the new generation is accepted cleanly.
@@ -664,5 +741,16 @@ mod tests {
 
         drop(core);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn committed_openrpc_schema_matches_code() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/hc.openrpc.json");
+        let generated = serde_json::to_string_pretty(&crate::api::openrpc()).unwrap() + "\n";
+        if std::env::var_os("HC_UPDATE_SCHEMA").is_some() {
+            std::fs::write(&path, &generated).unwrap();
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
+        assert_eq!(committed, generated, "schema/hc.openrpc.json is stale");
     }
 }

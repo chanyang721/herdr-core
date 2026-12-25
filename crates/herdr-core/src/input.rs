@@ -665,8 +665,9 @@ impl Core {
             t.check_program()?;
             let res = (t.reported, t.pid.unwrap_or(0) as i32);
             // Stop-withdraw: interrupting a terminal bumps its generation and
-            // withdraws any queued follow-ups before typing the stop key.
-            st.followups.withdraw_terminal(id);
+            // withdraws any queued follow-ups before typing the stop key, while
+            // keeping any uncertain-paste hold active until the turn advances.
+            st.followups.withdraw_terminal(id, false);
             res
         };
         self.changed.notify_waiters();
