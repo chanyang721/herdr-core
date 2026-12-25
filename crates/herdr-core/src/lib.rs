@@ -7,6 +7,7 @@ pub mod config;
 pub mod events;
 pub mod exec;
 pub mod files;
+pub mod followup;
 pub mod foreground;
 pub mod holder;
 pub mod holder_proto;

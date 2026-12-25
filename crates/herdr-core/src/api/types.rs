@@ -612,6 +612,47 @@ pub struct SendResult {
     pub wait: Option<crate::wait::WaitResult>,
 }
 
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone)]
+pub struct FollowUpParams {
+    /// The terminal: `t7`, a name, or `machine/t7`.
+    pub terminal: String,
+    /// Queued and pasted once the current turn ends.
+    pub text: String,
+    /// Deduplication key scoped to (terminal generation, sender, key).
+    #[arg(long)]
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Allow delivery even if the program is blocked (default holds while blocked).
+    #[arg(long)]
+    #[serde(default)]
+    pub force: bool,
+    /// Who is queuing the follow-up (`HC_TERMINAL_ID`, else parent pid).
+    #[arg(skip)]
+    pub caller: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FollowUpResult {
+    /// Unique identifier for this queued follow-up.
+    pub message_id: String,
+    /// Current delivery state: `queued`, `in_flight`, `delivered`, `uncertain`, or `withdrawn`.
+    pub state: String,
+    /// True when an existing entry matched `(generation, sender, idempotency_key)`.
+    pub deduplicated: bool,
+    /// Target terminal generation this follow-up is bound to.
+    pub generation: u64,
+    /// The program's status word when queued or delivered (null if never reported).
+    pub status: Option<String>,
+    /// The turn when queued or delivered.
+    pub turn: u64,
+    /// Whether the program started working after delivery (null until delivered or if non-reporting).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<bool>,
+    /// 1-based queue position while queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+}
+
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct WaitParams {
     /// The terminal; with `children`, whose children (default: the caller).

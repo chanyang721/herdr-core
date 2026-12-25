@@ -147,6 +147,9 @@ methods! { Ctx<'_>;
     "terminal.send" => terminal_send, SendParams => SendResult,
         "Paste text and press Enter after a person sends or clears their draft (at most 60 s since their last key), otherwise after ~3 s of quiet. Keys pressed during delivery are held, then delivered. Refuses a blocked program unless `force`.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "blocked", "status_mismatch", "invalid_params", "config", "cancelled", "denied"];
+    "terminal.followup" => terminal_followup, FollowUpParams => FollowUpResult,
+        "Queue text to be pasted and submitted once the terminal finishes its current turn, with optional idempotency key and automatic stop-withdraw on interrupt, exit, or loss.",
+        errors ["not_found", "machine_unknown", "finished", "unavailable", "invalid_params", "denied"];
     "terminal.wait" => terminal_wait, WaitParams => crate::wait::WaitResult,
         "Wait until the program is not working (any word but working, or it exited/was lost); already not working returns at once. A program that never reported status is working until it exits. After a send from the same caller, waits for the turn that send started. A message to the caller also ends it: ended false, reason message, from = sender. A timeout is a check-in: ended false, current status.",
         errors ["not_found", "machine_unknown", "invalid_params", "needs_target", "config", "unavailable", "denied"];
@@ -601,6 +604,13 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     };
     core.flush_observed().await?;
     Ok(SendResult { status: sent.status, turn: sent.turn, started: sent.started, wait: wait? })
+}
+
+async fn terminal_followup(core: Ctx<'_>, p: FollowUpParams) -> Result<FollowUpResult, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    let result = core.enqueue_followup(id, &p)?;
+    core.flush_observed().await?;
+    Ok(result)
 }
 
 async fn local_stream<T>(_: Ctx<'_>, _: T) -> Result<StreamReady, RpcError> {

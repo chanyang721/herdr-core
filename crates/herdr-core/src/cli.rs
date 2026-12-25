@@ -1,8 +1,8 @@
 //! `hc`: one API call per command. Tables for people, JSON when piped or `--json`.
 
 use crate::api::{
-    AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
-    SendParams, SubscribeParams, TerminalParams, WaitParams,
+    AttachParams, ExecParams, FollowUpParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams,
+    ReadParams, RunParams, SendParams, SubscribeParams, TerminalParams, WaitParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -62,6 +62,8 @@ enum Cmd {
     Keep(crate::api::KeepParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
     Send(SendParams),
+    /// Queue text to be delivered automatically after the terminal's current turn ends.
+    Followup(FollowUpParams),
     /// Wait for your children (--children any) or one terminal; a message to you also ends it.
     Wait(WaitParams),
     /// Press named keys (enter, esc, up, ctrl+c, alt+x, f5, a...).
@@ -433,6 +435,19 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             if !r["wait"].is_null() {
                 human = format!("{human}\n{}", describe_wait(&r["wait"]));
             }
+            Out { json: r, human }
+        }
+        Cmd::Followup(mut p) => {
+            p.caller = Some(caller());
+            let r = call("terminal.followup", to(&p))?;
+            let state = r["state"].as_str().unwrap_or("queued");
+            let dedup = if r["deduplicated"].as_bool() == Some(true) { " (deduplicated)" } else { "" };
+            let human = format!(
+                "{state}{dedup} id={} gen={} turn={}",
+                r["message_id"].as_str().unwrap_or("?"),
+                r["generation"],
+                r["turn"]
+            );
             Out { json: r, human }
         }
         Cmd::Keys(mut p) => {
@@ -877,6 +892,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("label", "terminal.label"),
     ("keep", "terminal.keep"),
     ("send", "terminal.send"),
+    ("followup", "terminal.followup"),
     ("wait", "terminal.wait"),
     ("keys", "terminal.keys"),
     ("interrupt", "terminal.interrupt"),

@@ -16,6 +16,8 @@ pub enum Job {
     Orphaned(u32),
     /// News for a parent on a core that dialed in (`desktop/t3`).
     NotesAfar(String),
+    /// Drain queued turn-gated follow-up messages for this terminal.
+    FollowUp(u32),
 }
 
 fn parent_id(t: &Terminal) -> Option<u32> {
@@ -242,6 +244,9 @@ impl Core {
                     if start {
                         tokio::spawn(self.clone().deliver_notes(parent));
                     }
+                }
+                Job::FollowUp(id) => {
+                    self.clone().spawn_followup_drainer(id);
                 }
                 Job::NotesAfar(parent) => {
                     let mut st = self.lock();
