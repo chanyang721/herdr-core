@@ -97,8 +97,7 @@ impl TerminalRing {
                     }
                 }
                 AnsiState::Osc => {
-                    self.ansi_len += 1;
-                    if c == '\x07' || self.ansi_len >= MAX_ESC_CHARS {
+                    if c == '\x07' {
                         self.ansi = AnsiState::Normal;
                         self.ansi_len = 0;
                     } else if c == '\x1b' {
@@ -436,9 +435,13 @@ mod tests {
         store.push(1, b"[38;5;196");
         store.push(1, b"mMID\x1b]2;ti");
         store.push(1, b"tle\x1b");
-        store.push(1, b"\\post\n");
+        store.push(1, b"\\post");
+        // Long OSC (>256 chars, e.g. OSC 52 clipboard or OSC 8 hyperlink) must stay stripped until BEL/ST.
+        store.push(1, b"\x1b]52;c;");
+        store.push(1, &vec![b'A'; 512]);
+        store.push(1, b"\x07end\n");
         let r = store.read_since(1, &c0).unwrap();
-        assert_eq!(r.text, "preMIDpost\n");
+        assert_eq!(r.text, "preMIDpostend\n");
 
         // Grow terminal 1 to ~64KiB, then evict it completely via terminal 2 under a 64KiB global cap.
         let mut cap_store = OutputRing::with_limits(64 * 1024, 64 * 1024);
