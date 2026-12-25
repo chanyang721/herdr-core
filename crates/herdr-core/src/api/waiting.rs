@@ -13,19 +13,27 @@ pub(super) fn wait_timeout(core: &Core, given: Option<f64>) -> Result<Duration, 
 
 pub(super) async fn terminal_wait(core: Ctx<'_>, p: WaitParams) -> Result<WaitResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?;
+    let quiet = match p.quiet {
+        Some(secs) if secs.is_finite() && secs > 0.0 && secs <= 86_400.0 => Some(Duration::from_secs_f64(secs)),
+        Some(_) => return Err(RpcError::invalid_params("quiet must be a finite positive number of seconds (<= 86400)")),
+        None => None,
+    };
     if let Some(mode) = p.children {
+        if p.output.is_some() || quiet.is_some() || p.exit {
+            return Err(RpcError::invalid_params("output, quiet, and exit wait on one terminal, not children"));
+        }
         let result = wait_children_everywhere(core, &p, &word(&mode), timeout).await;
         core.flush_observed().await?;
         return result;
     }
     let terminal = p.terminal.as_deref().ok_or_else(|| RpcError::invalid_params("give a terminal, or children"))?;
     let id = resolve(core, terminal)?;
-    let bare = p.output.is_none();
+    let bare = p.output.is_none() && quiet.is_none() && !p.exit;
     // The turn the caller's last send started: kept through timeouts (a retry
     // still waits for it), dropped once a wait ends unless a newer send replaced it.
     let key = p.caller.clone().filter(|_| bare).map(|c| (c, id));
     let after_turn = key.as_ref().and_then(|k| core.lock().last_send.get(k).copied());
-    let spec = WaitSpec { output: p.output, timeout, after_turn };
+    let spec = WaitSpec { output: p.output, quiet, exit: p.exit, timeout, after_turn };
     let r = watched(core, p.caller.clone(), id, spec).await;
     if r.ended
         && let Some(k) = key
@@ -112,6 +120,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         signal: t.signal,
         children: Vec::new(),
         from: None,
+        quiet: None,
     }
 }
 
@@ -160,6 +169,8 @@ pub(super) async fn wait_children_everywhere(
         terminal: p.terminal.clone(),
         children: p.children,
         output: None,
+        quiet: None,
+        exit: false,
         timeout: p.timeout,
         caller: p.caller.clone(),
     };
@@ -212,6 +223,7 @@ pub(super) async fn wait_children_everywhere(
                     signal: None,
                     children,
                     from,
+                    quiet: None,
                 });
             }
             side = sides.join_next() => {
@@ -265,6 +277,7 @@ pub(super) async fn wait_children(
         signal: None,
         children,
         from: None,
+        quiet: None,
     };
     let any = mode == "any";
     let caller = p.caller.clone();

@@ -20,6 +20,10 @@ pub struct WaitSpec {
     /// Ends when output produced after the wait started contains this; then
     /// only blocked, error or exit end it otherwise.
     pub output: Option<String>,
+    /// Ends when the terminal produces no non-stitching output for this long.
+    pub quiet: Option<Duration>,
+    /// Ignore status changes and wait until the terminal exits or is lost.
+    pub exit: bool,
     pub timeout: Duration,
     /// End at once if this turn already ended (a wait right after a send).
     pub after_turn: Option<u64>,
@@ -48,6 +52,9 @@ pub struct WaitResult {
     /// null when a person sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// True when a `quiet` wait ended because output stayed silent for the requested duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
 }
 
 /// Whether a status change from `prev` to `new` ends the wait.
@@ -62,7 +69,7 @@ fn stuck(word: Option<&str>) -> bool {
 
 /// The text of a chunk of output after what the last one `held`: a character
 /// cut at the chunk's end waits there for the rest instead of becoming U+FFFD.
-fn text_of(held: &mut Vec<u8>, bytes: &[u8]) -> String {
+pub(crate) fn text_of(held: &mut Vec<u8>, bytes: &[u8]) -> String {
     held.extend_from_slice(bytes);
     // Only a start that more bytes could still make valid; anything else is U+FFFD now.
     let open =
@@ -141,6 +148,7 @@ impl Core {
             signal: t.and_then(|t| t.signal),
             children: Vec::new(),
             from: None,
+            quiet: None,
         }
     }
 
@@ -149,6 +157,7 @@ impl Core {
     pub async fn wait(&self, id: u32, spec: WaitSpec, waiter: Option<u32>) -> WaitResult {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let watch_output = spec.output.is_some() || spec.quiet.is_some();
         let start = {
             let mut st = self.lock();
             self.subscribe(
@@ -156,7 +165,7 @@ impl Core {
                 Filter { terminal: Some(crate::terminals::address(id)), ..Default::default() },
                 Sink::Waiter(tx.clone()),
             );
-            if spec.output.is_some() {
+            if watch_output {
                 st.output_watch.entry(id).or_default().push(out_tx.clone());
             }
             st.reg.terminals.get(&id).cloned()
@@ -167,20 +176,27 @@ impl Core {
         let Some(start) = start.filter(|t| t.is_live() && !t.program_lost()) else {
             return result(true, "exit", None);
         };
-        if spec.after_turn.is_some_and(|k| start.turn > k) {
-            return result(true, "status", None);
+        if !spec.exit {
+            if spec.after_turn.is_some_and(|k| start.turn > k) {
+                return result(true, "status", None);
+            }
+            // Already not working: that is the answer. A program that never reported
+            // is working until it exits. Not after a send whose turn hasn't started:
+            // idle then is the old turn's word.
+            let now = crate::status::state(&start);
+            let pending = spec.after_turn.is_some() && !stuck(now);
+            let already = if watch_output {
+                stuck(now)
+            } else {
+                start.reported && !pending && ends(Some("working"), now)
+            };
+            if already {
+                return result(true, "status", None);
+            }
         }
-        // Already not working: that is the answer. A program that never reported
-        // is working until it exits. Not after a send whose turn hasn't started:
-        // idle then is the old turn's word.
-        let now = crate::status::state(&start);
-        let pending = spec.after_turn.is_some() && !stuck(now);
-        let already =
-            if spec.output.is_some() { stuck(now) } else { start.reported && !pending && ends(Some("working"), now) };
-        if already {
-            return result(true, "status", None);
-        }
-        let deadline = tokio::time::Instant::now() + spec.timeout;
+        let started_at = tokio::time::Instant::now();
+        let deadline = started_at + spec.timeout;
+        let mut quiet_deadline = spec.quiet.map(|q| started_at + q);
         let mut prev = crate::status::state(&start).map(String::from);
         let mut seen = String::new();
         let mut held = Vec::new();
@@ -191,6 +207,8 @@ impl Core {
             if let Some(from) = waiter.and_then(|w| self.lock().take_message(w)) {
                 return WaitResult { from, ..result(false, "message", None) };
             }
+            let quiet_fires = quiet_deadline.is_some_and(|q| q <= deadline);
+            let quiet_at = quiet_deadline.unwrap_or(deadline);
             tokio::select! {
                 _ = changed, if waiter.is_some() => {}
                 event = events.recv() => {
@@ -198,12 +216,18 @@ impl Core {
                     match event["type"].as_str() {
                         Some("status") => {
                             let new = crate::status::event_state(&event["data"]).map(String::from);
-                            let stop = if spec.output.is_some() { stuck(new.as_deref()) } else { ends(prev.as_deref(), new.as_deref()) };
-                            // A finish clears the status just before it says how the program
-                            // ended: that is an exit, and its finished or lost event follows.
-                            let gone = || !self.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && !t.program_lost());
-                            if stop && !(new.is_none() && gone()) {
-                                return result(true, "status", Some(new));
+                            if !spec.exit {
+                                let stop = if watch_output {
+                                    stuck(new.as_deref())
+                                } else {
+                                    ends(prev.as_deref(), new.as_deref())
+                                };
+                                // A finish clears the status just before it says how the program
+                                // ended: that is an exit, and its finished or lost event follows.
+                                let gone = || !self.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live() && !t.program_lost());
+                                if stop && !(new.is_none() && gone()) {
+                                    return result(true, "status", Some(new));
+                                }
                             }
                             prev = new;
                         }
@@ -219,16 +243,26 @@ impl Core {
                         _ => {}
                     }
                 }
-                Some(bytes) = output.recv() => {
-                    seen.push_str(&text_of(&mut held, &bytes));
-                    if spec.output.as_deref().is_some_and(|needle| seen.contains(needle)) {
-                        return result(true, "output", None);
+                Some(bytes) = output.recv(), if watch_output => {
+                    if !bytes.is_empty()
+                        && let Some(q) = spec.quiet
+                    {
+                        quiet_deadline = Some(tokio::time::Instant::now() + q);
                     }
-                    if seen.len() > SEEN_MAX {
-                        let cut = seen.len() - SEEN_MAX / 2;
-                        let cut = (cut..seen.len()).find(|i| seen.is_char_boundary(*i)).unwrap_or(0);
-                        seen.drain(..cut);
+                    if spec.output.is_some() {
+                        seen.push_str(&text_of(&mut held, &bytes));
+                        if spec.output.as_deref().is_some_and(|needle| seen.contains(needle)) {
+                            return result(true, "output", None);
+                        }
+                        if seen.len() > SEEN_MAX {
+                            let cut = seen.len() - SEEN_MAX / 2;
+                            let cut = (cut..seen.len()).find(|i| seen.is_char_boundary(*i)).unwrap_or(0);
+                            seen.drain(..cut);
+                        }
                     }
+                }
+                _ = tokio::time::sleep_until(quiet_at), if quiet_fires => {
+                    return WaitResult { quiet: Some(true), ..result(true, "output", None) };
                 }
                 _ = tokio::time::sleep_until(deadline) => return result(false, "timeout", None),
             }
@@ -273,5 +307,131 @@ mod tests {
             assert_eq!(text_of(&mut held, bad), String::from_utf8_lossy(bad), "{bad:?} can never become a character");
             assert!(held.is_empty());
         }
+    }
+
+    fn test_core() -> (std::sync::Arc<Core>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("hc-wait-{}", crate::platform::random_hex()));
+        let paths = crate::paths::Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        (core, root)
+    }
+
+    #[tokio::test]
+    async fn wait_quiet_resets_on_output_ignores_stitching_and_honors_timeout() {
+        let (core, root) = test_core();
+        let id = {
+            let mut st = core.lock();
+            let id = st
+                .reg
+                .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
+                .unwrap();
+            st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 65536));
+            id
+        };
+
+        // Stitching output must not reset quiet or pollute output_ring.
+        {
+            let mut st = core.lock();
+            st.stitching.insert(id);
+            core.output(&mut st, id, b"stitch-frame\n");
+            st.stitching.remove(&id);
+        }
+        let cursor0 = core.lock().output_ring.cursor(id);
+        assert_eq!(core.lock().output_ring.read_since(id, &cursor0).unwrap().text, "");
+
+        // Quiet wait resets when real output arrives, then succeeds once quiet window passes.
+        let core_bg = core.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let mut st = core_bg.lock();
+            core_bg.output(&mut st, id, b"hello\n");
+        });
+        let started = tokio::time::Instant::now();
+        let res = core
+            .wait(
+                id,
+                WaitSpec {
+                    output: None,
+                    quiet: Some(Duration::from_millis(80)),
+                    exit: false,
+                    timeout: Duration::from_secs(2),
+                    after_turn: None,
+                },
+                None,
+            )
+            .await;
+        feeder.await.unwrap();
+        assert!(res.ended);
+        assert_eq!(res.reason, "output");
+        assert_eq!(res.quiet, Some(true));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+
+        // Incremental read sees the live output without the stitch frame.
+        let inc = core.lock().output_ring.read_since(id, &cursor0).unwrap();
+        assert_eq!(inc.text, "hello\n");
+        assert!(!inc.truncated);
+
+        // Overall timeout wins when quiet exceeds timeout.
+        let timed = core
+            .wait(
+                id,
+                WaitSpec {
+                    output: None,
+                    quiet: Some(Duration::from_secs(5)),
+                    exit: false,
+                    timeout: Duration::from_millis(60),
+                    after_turn: None,
+                },
+                None,
+            )
+            .await;
+        assert!(!timed.ended);
+        assert_eq!(timed.reason, "timeout");
+        assert_eq!(timed.quiet, None);
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn wait_exit_ignores_status_changes_until_finish() {
+        let (core, root) = test_core();
+        let id = {
+            let mut st = core.lock();
+            st.reg
+                .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
+                .unwrap()
+        };
+        let core_bg = core.clone();
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            {
+                let mut st = core_bg.lock();
+                core_bg.emit(&mut st, "status", id, serde_json::json!({"state": "done"}));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            {
+                let mut st = core_bg.lock();
+                core_bg.record_finish(&mut st, id, crate::holder_proto::Exit { code: Some(7), signal: None }, "exited");
+            }
+        });
+        let res = core
+            .wait(
+                id,
+                WaitSpec { output: None, quiet: None, exit: true, timeout: Duration::from_secs(2), after_turn: None },
+                None,
+            )
+            .await;
+        driver.await.unwrap();
+        assert!(res.ended);
+        assert_eq!(res.reason, "exit");
+        assert_eq!(res.exit_code, Some(7));
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -553,6 +553,8 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
                 );
             } else if r["why"] == "unaligned" {
                 human.push_str("\n[hc] incomplete: it lost its place scrolling up; older output is missing");
+            } else if r["why"] == "discontinuous" {
+                human.push_str("\n[hc] incomplete: cursor crossed a restart or handover; showing current buffer");
             } else if r["complete"] == false {
                 human.push_str("\n[hc] incomplete: older output may be missing");
             }

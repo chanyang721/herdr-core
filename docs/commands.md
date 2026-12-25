@@ -19,7 +19,7 @@ Terminals
                               --table prints a table even when piped
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)
-  read <t>                    print its screen and history
+  read <t>                    print its screen and history (--since: output after cursor)
   kill <t>                    end its program
   rm <t>                      remove a finished terminal
   label <t> k=v...            set labels
@@ -31,7 +31,7 @@ Talk to programs
   followup <t> <text>         queue text to deliver after the current turn ends
   keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
   interrupt <t>               press the stop key, report what happened
-  wait <t>                    wait until it stops working (--output X: until it prints X,
+  wait <t>                    wait until it stops working (--output X, --quiet S, --exit,
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
 
@@ -508,6 +508,7 @@ Arguments:
 Options:
       --json           JSON output even in a terminal
       --lines <LINES>  Lines of history above the screen [default: 0]
+      --since <SINCE>  Return only output printed after this cursor from an earlier read
   -h, --help           Print help
 ```
 
@@ -724,6 +725,12 @@ Options:
 
       --output <OUTPUT>
           For programs, not agents: end when output printed after the wait started contains this text (plain text, escape sequences stripped). Blocked, error or exit end it too
+
+      --quiet <QUIET>
+          End once the terminal produces no output for this many seconds (bounded by timeout). Blocked, error or exit end it too
+
+      --exit
+          Wait until the terminal exits or is lost, ignoring intermediate status changes
 
       --timeout <TIMEOUT>
           Seconds before it checks in (default: config `wait_timeout`, else 180)

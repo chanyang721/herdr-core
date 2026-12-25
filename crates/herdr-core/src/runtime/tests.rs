@@ -384,7 +384,7 @@ async fn server_stop_succeeds_even_when_the_registry_flush_times_out() {
 #[tokio::test]
 async fn a_wait_leaves_nothing_registered_however_it_ends() {
     let (core, root) = test_core();
-    let spec = || crate::wait::WaitSpec { output: Some("never".into()), timeout: Duration::ZERO, after_turn: None };
+    let spec = || crate::wait::WaitSpec { output: Some("never".into()), quiet: None, exit: false, timeout: Duration::ZERO, after_turn: None };
     let new = || crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
     let (done, quiet) = {
         let mut st = core.lock();

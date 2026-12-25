@@ -458,6 +458,10 @@ pub struct ReadParams {
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     pub lines: usize,
+    /// Return only output printed after this cursor from an earlier read.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -471,9 +475,19 @@ pub struct ReadResult {
     /// (a full-screen app is not scrolled in these states). Stitched: "gap" (it
     /// scrolled past blank rows taller than the screen, like a picture; text on
     /// both sides is there, rows in between may be missing) or "unaligned" (it
-    /// lost its place; what it read before that is there).
+    /// lost its place; what it read before that is there). Incremental:
+    /// "discontinuous" (cursor crossed a restart or handover).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Opaque output cursor for passing to a subsequent `read --since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// True when this result was served incrementally from the output ring via `since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<bool>,
+    /// True when `since` fell behind the retained output window or crossed a discontinuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -675,6 +689,15 @@ pub struct WaitParams {
     /// error or exit end it too.
     #[arg(long)]
     pub output: Option<String>,
+    /// End once the terminal produces no output for this many seconds (bounded by timeout).
+    /// Blocked, error or exit end it too.
+    #[arg(long, value_parser = cli_seconds)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<f64>,
+    /// Wait until the terminal exits or is lost, ignoring intermediate status changes.
+    #[arg(long)]
+    #[serde(default)]
+    pub exit: bool,
     /// Seconds before it checks in (default: config `wait_timeout`, else 180).
     #[arg(long, value_parser = cli_seconds)]
     pub timeout: Option<f64>,

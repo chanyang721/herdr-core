@@ -243,6 +243,7 @@ impl Core {
                 }
             }
             let tail = tails.remove(&id).unwrap_or_default();
+            st.output_ring.adopt_tail(id, h.raw_offset, &tail);
             if let Some(resume) = &mut st.reg.terminals.get_mut(&id).expect("adopted").resume {
                 resume.adopt(h.pid, h.raw_offset);
                 self.resume_output(st, id, &tail, now_ms());
@@ -502,6 +503,9 @@ impl Core {
                 t.exit_code = None;
                 t.signal = None;
                 let created = t.clone();
+                if restarted {
+                    st.output_ring.reset_program(id);
+                }
                 let public = serde_json::to_value(crate::terminals::Public(created.clone())).unwrap_or_default();
                 self.emit(st, if restarted { "restarted" } else { "created" }, id, public);
                 self.save(st);
