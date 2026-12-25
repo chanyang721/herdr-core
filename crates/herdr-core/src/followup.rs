@@ -26,6 +26,7 @@ struct QueuedItem {
     caller: Option<String>,
     force: bool,
     generation: u64,
+    program_epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +44,10 @@ struct Record {
 #[derive(Default)]
 pub struct Store {
     generations: HashMap<u32, u64>,
+    /// Bumped only on program finish/loss/replacement (`clear_hold = true`),
+    /// never on `interrupt`. Prevents an in-flight delivery from re-applying a
+    /// stale hold after a `keep` terminal lost its program and recovered.
+    program_epochs: HashMap<u32, u64>,
     queues: HashMap<u32, VecDeque<QueuedItem>>,
     tasks: HashSet<u32>,
     /// Turn at which delivery became `uncertain` or `started` was unconfirmed:
@@ -63,13 +68,20 @@ impl Store {
         self.generations.get(&id).copied().unwrap_or(0)
     }
 
+    pub fn program_epoch(&self, id: u32) -> u64 {
+        self.program_epochs.get(&id).copied().unwrap_or(0)
+    }
+
     /// Bumps the terminal's generation and withdraws all queued follow-ups.
     /// `clear_hold` is true when the program finished/restarted (input buffer
-    /// is gone) and false on `interrupt` (pasted text may remain in the buffer).
+    /// is gone, bumps `program_epoch`) and false on `interrupt` (same program
+    /// still running; pasted text may remain in the buffer).
     pub fn withdraw_terminal(&mut self, id: u32, clear_hold: bool) -> usize {
         let next = self.generation(id).saturating_add(1);
         self.generations.insert(id, next);
         if clear_hold {
+            let next_epoch = self.program_epoch(id).saturating_add(1);
+            self.program_epochs.insert(id, next_epoch);
             self.held.remove(&id);
         }
         let Some(queue) = self.queues.remove(&id) else {
@@ -90,6 +102,7 @@ impl Store {
     pub fn forget_terminal(&mut self, id: u32) {
         self.withdraw_terminal(id, true);
         self.generations.remove(&id);
+        self.program_epochs.remove(&id);
         self.tasks.remove(&id);
         if let Some(ids) = self.record_order.remove(&id) {
             for message_id in ids {
@@ -106,8 +119,12 @@ impl Store {
         self.held.get(&id).is_some_and(|&held_turn| current_turn <= held_turn)
     }
 
-    fn hold(&mut self, id: u32, turn: u64) {
+    fn hold(&mut self, id: u32, expected_epoch: u64, turn: u64) -> bool {
+        if self.program_epoch(id) != expected_epoch {
+            return false;
+        }
         self.held.entry(id).and_modify(|t| *t = (*t).max(turn)).or_insert(turn);
+        true
     }
 
     fn queue_position(&self, id: u32, message_id: &str) -> Option<usize> {
@@ -223,6 +240,7 @@ impl Core {
             (state_word(t), t.turn)
         };
         let generation = st.followups.generation(id);
+        let program_epoch = st.followups.program_epoch(id);
         let sender = canonical_sender(&st, p.caller.as_deref());
         if let Some(ref k) = key
             && let Some(existing) = st.followups.dedup.get(&(id, generation, sender.clone(), k.clone())).cloned()
@@ -256,6 +274,7 @@ impl Core {
             caller: p.caller.clone(),
             force: p.force,
             generation,
+            program_epoch,
         });
         let result = st.followups.result_of(id, &message_id, false);
         let start = st.followups.tasks.insert(id);
@@ -331,6 +350,7 @@ impl Core {
             }
 
             let expected_gen = item.generation;
+            let expected_epoch = item.program_epoch;
             let force = item.force;
             let text = item.text.clone();
             let message_id = item.message_id.clone();
@@ -429,8 +449,8 @@ impl Core {
                             rec.turn = turn;
                             rec.started = Some(false);
                         }
-                        if st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
-                            st.followups.hold(id, hold_turn);
+                        if st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.check_program().is_ok()) {
+                            st.followups.hold(id, expected_epoch, hold_turn);
                         }
                         self.changed.notify_waiters();
                         continue;
@@ -477,9 +497,13 @@ impl Core {
                         rec.started = started;
                     }
                     // If `started` was not confirmed on a reporting agent, hold the next
-                    // queued follow-up until the terminal advances past `turn`.
-                    if reported && started != Some(true) {
-                        st.followups.hold(id, turn);
+                    // queued follow-up until the terminal advances past `turn` — only if
+                    // the same program instance is still running (never after holder_lost/exit).
+                    if reported
+                        && started != Some(true)
+                        && st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.check_program().is_ok())
+                    {
+                        st.followups.hold(id, expected_epoch, turn);
                     }
                     self.changed.notify_waiters();
                 }
@@ -591,22 +615,28 @@ mod tests {
             caller: Some("t1".into()),
             force: false,
             generation: 0,
+            program_epoch: 0,
         });
 
         // Uncertain/unconfirmed hold persists across interrupt (clear_hold=false) so a new G+1
         // message in the same turn cannot submit leftover pasted text until turn advances.
-        store.hold(7, 3);
+        assert!(store.hold(7, 0, 3));
         assert!(store.is_held(7, 3));
         let withdrawn = store.withdraw_terminal(7, false);
         assert_eq!(withdrawn, 1);
         assert_eq!(store.generation(7), 1);
+        assert_eq!(store.program_epoch(7), 0, "interrupt must not bump program_epoch");
         assert_eq!(store.records["m1"].state, "withdrawn");
         assert!(store.queues.get(&7).is_none());
         assert!(store.is_held(7, 3), "interrupt must keep uncertain hold for the same turn");
         assert!(!store.is_held(7, 4), "advancing turn releases the hold");
 
-        // Program finish/restart (clear_hold=true) clears the hold.
+        // Program finish/holder_lost (clear_hold=true) bumps program_epoch, clears the hold,
+        // and rejects any late hold attempt from the old program_epoch (e.g. kept terminal recovery).
         store.withdraw_terminal(7, true);
+        assert_eq!(store.program_epoch(7), 1);
+        assert!(!store.is_held(7, 3));
+        assert!(!store.hold(7, 0, 3), "stale program_epoch must not re-apply hold after holder_lost");
         assert!(!store.is_held(7, 3));
 
         // Old dedup key does not collide with new generation or another sender.
