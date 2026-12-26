@@ -1324,15 +1324,36 @@
             "description": "False when part of what was asked for may be missing.",
             "type": "boolean"
           },
+          "cursor": {
+            "description": "Opaque output cursor for passing to a subsequent `read --since`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "how": {
             "description": "\"screen\", \"history\", or \"stitched\" (a full-screen app, read by scrolling it).",
             "type": "string"
           },
+          "incremental": {
+            "description": "True when this result was served incrementally from the output ring via `since`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "text": {
             "type": "string"
           },
+          "truncated": {
+            "description": "True when `since` fell behind the retained output window or crossed a discontinuity.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "why": {
-            "description": "Why it is incomplete. Only the screen: \"working\", \"blocked\" or \"error\"\n(a full-screen app is not scrolled in these states). Stitched: \"gap\" (it\nscrolled past blank rows taller than the screen, like a picture; text on\nboth sides is there, rows in between may be missing) or \"unaligned\" (it\nlost its place; what it read before that is there).",
+            "description": "Why it is incomplete. Only the screen: \"working\", \"blocked\" or \"error\"\n(a full-screen app is not scrolled in these states). Stitched: \"gap\" (it\nscrolled past blank rows taller than the screen, like a picture; text on\nboth sides is there, rows in between may be missing) or \"unaligned\" (it\nlost its place; what it read before that is there). Incremental:\n\"discontinuous\" (cursor crossed a restart or handover).",
             "type": [
               "string",
               "null"
@@ -2143,6 +2164,13 @@
             "description": "With a message: the sender's address (the text is already in your input);\nnull when a person sent it.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "quiet": {
+            "description": "True when a `quiet` wait ended because output stayed silent for the requested duration.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -3545,6 +3573,13 @@
           "message": "machine_unknown"
         },
         {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
           "code": -32000,
           "data": {
             "kind": "denied"
@@ -3575,6 +3610,18 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          }
+        },
+        {
+          "description": "Return only output printed after this cursor from an earlier read.",
+          "name": "since",
+          "required": false,
+          "schema": {
+            "description": "Return only output printed after this cursor from an earlier read.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         {
@@ -4121,6 +4168,16 @@
           }
         },
         {
+          "description": "Wait until the terminal exits or is lost, ignoring intermediate status changes.",
+          "name": "exit",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Wait until the terminal exits or is lost, ignoring intermediate status changes.",
+            "type": "boolean"
+          }
+        },
+        {
           "description": "For programs, not agents: end when output printed after the wait started\ncontains this text (plain text, escape sequences stripped). Blocked,\nerror or exit end it too.",
           "name": "output",
           "required": false,
@@ -4128,6 +4185,19 @@
             "description": "For programs, not agents: end when output printed after the wait started\ncontains this text (plain text, escape sequences stripped). Blocked,\nerror or exit end it too.",
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "End once the terminal produces no output for this many seconds (bounded by timeout).\nBlocked, error or exit end it too.",
+          "name": "quiet",
+          "required": false,
+          "schema": {
+            "description": "End once the terminal produces no output for this many seconds (bounded by timeout).\nBlocked, error or exit end it too.",
+            "format": "double",
+            "type": [
+              "number",
               "null"
             ]
           }

@@ -64,6 +64,9 @@ dialog may be open), fix that, then send the task. Don't blindly resend.
 - `hc wait <t>`: until that terminal stops working or exits.
 - `hc wait <t> --output ready`: until it prints `ready`. It only sees output
   printed after the wait starts; if it may already be there, `hc read` first.
+- `hc wait <t> --quiet 2`: until it produces no output for 2 seconds (bounded by `--timeout`).
+- `hc wait <t> --exit`: until the terminal exits or is lost, ignoring status changes.
+- `hc read <t> --since <cursor>`: only output printed after the `cursor` returned by a previous `hc read --json`.
 
 One wait per tool call. Messages to you arrive only after your tool call
 ends, so end it, look at the result, then wait again if needed. A wait that

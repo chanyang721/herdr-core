@@ -516,8 +516,16 @@ async fn forward_waiting(core: &Core, m: &Machine, method: &str, mut params: Val
             if params["children"].is_null() { terminal.split_once('/').map_or(terminal, |(_, t)| t) } else { terminal };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64();
         let mut wait = json!({"terminal": local, "timeout": left, "caller": caller, "children": params["children"]});
-        if !params["output"].is_null() {
-            wait["output"] = params["output"].clone();
+        if method == "terminal.wait" {
+            if !params["output"].is_null() {
+                wait["output"] = params["output"].clone();
+            }
+            if !params["quiet"].is_null() {
+                wait["quiet"] = params["quiet"].clone();
+            }
+            if params["exit"] == json!(true) {
+                wait["exit"] = json!(true);
+            }
         }
         let r = match forward_once(core, m, "terminal.wait", wait).await {
             Err(e) if line_lost(&e) => continue,

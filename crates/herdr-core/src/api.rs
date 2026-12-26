@@ -140,7 +140,7 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable", "denied"];
     "terminal.read" => terminal_read, ReadParams => ReadResult,
         "The screen plus `lines` of history as text, live or finished.",
-        errors ["not_found", "machine_unknown", "denied"];
+        errors ["not_found", "machine_unknown", "invalid_params", "denied"];
     "terminal.attach" => terminal_attach, AttachParams => AttachResult,
         "Open a raw stream to a live terminal on this framed connection (see `hello` with `framed`). Loss ends the stream even when kept; reattach after the restarted event.",
         errors ["not_found", "machine_unknown", "finished", "unavailable", "needs_framed", "denied"];
@@ -462,16 +462,38 @@ async fn terminal_label(core: Ctx<'_>, p: LabelParams) -> Result<Public, RpcErro
 async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcError> {
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
+    if let Some(since) = p.since.as_deref() {
+        let r = core.lock().output_ring.read_since(id, since).map_err(RpcError::invalid_params)?;
+        core.flush_observed().await?;
+        return Ok(ReadResult {
+            text: r.text,
+            complete: !r.truncated,
+            how: "history".into(),
+            why: r.discontinuous.then(|| "discontinuous".into()),
+            cursor: Some(r.cursor),
+            incremental: Some(true),
+            truncated: Some(r.truncated),
+        });
+    }
     // A full-screen app keeps its history to itself: scroll it to read it.
     let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
     if full_screen && p.lines > 0 {
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
             Some((text, complete, why)) => {
-                ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
+                let cursor = core.lock().output_ring.cursor(id);
+                ReadResult {
+                    text,
+                    complete,
+                    how: "stitched".into(),
+                    why: why.map(Into::into),
+                    cursor: Some(cursor),
+                    incremental: None,
+                    truncated: None,
+                }
             }
             None => {
-                let st = core.lock();
+                let mut st = core.lock();
                 let text = st.screens.get(&id).map(|s| crate::stitch::text(&s.screen_rows())).unwrap_or_default();
                 let why = st
                     .reg
@@ -480,18 +502,30 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                     .and_then(crate::status::state)
                     .filter(|w| matches!(*w, "working" | "blocked" | "error"))
                     .map(String::from);
-                ReadResult { text, complete: false, how: "screen".into(), why }
+                let cursor = st.output_ring.cursor(id);
+                ReadResult {
+                    text,
+                    complete: false,
+                    how: "screen".into(),
+                    why,
+                    cursor: Some(cursor),
+                    incremental: None,
+                    truncated: None,
+                }
             }
         };
         core.flush_observed().await?;
         return Ok(result);
     }
     let result = {
-        let st = core.lock();
+        let mut st = core.lock();
         let t = st.reg.terminals.get(&id).expect("resolved");
         let lines = if t.is_live() { p.lines } else { p.lines.min(FINISHED_LINES) };
         let rows = t.rows as usize;
         let exact = t.screen == "exact";
+        let printed = t.printed;
+        let is_live = t.is_live();
+        let full = t.full_screen;
         let text = core.screen_text(&st, id);
         let mut complete = exact && text.is_some();
         let text = text.unwrap_or_default();
@@ -499,17 +533,21 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
         let start = all.len().saturating_sub(rows + lines);
         // Asked for more than is kept, and more was printed than is kept: some is gone.
         let kept = all.len().saturating_sub(rows).min(lines);
-        if p.lines > kept && t.printed > (kept + rows) as u64 {
+        if p.lines > kept && printed > (kept + rows) as u64 {
             complete = false;
         }
-        if p.lines > 0 && !t.is_live() && t.full_screen {
+        if p.lines > 0 && !is_live && full {
             complete = false;
         }
+        let cursor = st.output_ring.cursor(id);
         ReadResult {
             text: all[start..].join("\n"),
             complete,
             how: if p.lines == 0 { "screen" } else { "history" }.into(),
             why: None,
+            cursor: Some(cursor),
+            incremental: None,
+            truncated: None,
         }
     };
     core.flush_observed().await?;
@@ -593,7 +631,7 @@ async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcEr
     let wait = if p.wait && sent.started == Some(false) {
         Ok(Some(core.wait_result(id, false, "not_started", None)))
     } else if p.wait {
-        let spec = WaitSpec { output: None, timeout, after_turn: Some(sent.turn) };
+        let spec = WaitSpec { output: None, quiet: None, exit: false, timeout, after_turn: Some(sent.turn) };
         tokio::select! {
             biased;
             () = crate::server::request_cancelled() => Err(crate::server::cancelled()),
