@@ -104,9 +104,35 @@ pub(super) async fn forward_once(core: &Core, m: &Machine, method: &str, mut par
         ));
     }
     let grant = RunGrant::start(core, m, method, &params);
+    let reply_grant = if method == "terminal.send" {
+        params["terminal"].as_str().and_then(|target| {
+            crate::inbox::grant_remote_reply_pending(core, &m.id, target, params["caller"].as_str())
+        })
+    } else {
+        None
+    };
+    let child_run_grant = if method == "terminal.run" && params["no_parent"] != true && params["parent"].is_null() {
+        // Always mint a fresh internal correlation label so caller-supplied labels can never collide.
+        let fresh = crate::platform::random_hex();
+        if !params["labels"].is_object() {
+            params["labels"] = json!({});
+        }
+        params["labels"]["hc.inbox.run"] = fresh.clone().into();
+        crate::inbox::PendingRemoteChildRun::start(core, &m.id, params["caller"].as_str(), &fresh)
+    } else {
+        None
+    };
     let result = line.call(&m.name, method, params, deadline).await;
     if let Some(grant) = grant {
         grant.answered(&result);
+    }
+    if let Ok(ref reply) = result {
+        if let Some(g) = reply_grant {
+            g.commit();
+        }
+        if let Some(cg) = child_run_grant {
+            cg.finish(reply["address"].as_str());
+        }
     }
     let reply = result.map_err(|e| match e.kind.as_str() {
         "unknown_method" => RpcError::new(

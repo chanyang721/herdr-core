@@ -477,6 +477,43 @@
         ],
         "type": "string"
       },
+      "InboxMode": {
+        "description": "Who may send messages into a terminal (`terminal.send`).",
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "Any caller may send (default).",
+            "type": "string"
+          },
+          {
+            "const": "replies",
+            "description": "Only humans (no caller terminal), itself, or peers granted a 1-time reply slot.",
+            "type": "string"
+          }
+        ]
+      },
+      "InboxResult": {
+        "properties": {
+          "grants": {
+            "description": "Total pending 1-time reply grants currently held by this terminal.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inbox": {
+            "$ref": "#/components/schemas/InboxMode"
+          },
+          "terminal": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "terminal",
+          "inbox",
+          "grants"
+        ],
+        "type": "object"
+      },
       "InitialSize": {
         "properties": {
           "cols": {
@@ -1476,6 +1513,10 @@
             "description": "Which terminal the program believes it runs in (TERM_PROGRAM and\nversion), fixed at start; XTVERSION answers with it.",
             "type": "string"
           },
+          "inbox": {
+            "$ref": "#/components/schemas/InboxMode",
+            "description": "Who may send messages to this terminal (`open` or `replies`)."
+          },
           "keep": {
             "default": false,
             "description": "Recover a lost terminal in place using its OSC 7577 resume command or a shell. Ordinary exits and kills are final.",
@@ -1980,6 +2021,10 @@
             "default": "",
             "description": "Which terminal the program believes it runs in (TERM_PROGRAM and\nversion), fixed at start; XTVERSION answers with it.",
             "type": "string"
+          },
+          "inbox": {
+            "$ref": "#/components/schemas/InboxMode",
+            "description": "Who may send messages to this terminal (`open` or `replies`)."
           },
           "keep": {
             "default": false,
@@ -3481,6 +3526,67 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/Terminal"
+        }
+      }
+    },
+    {
+      "description": "Inspect or set a terminal's cooperative inbox policy (`open` or `replies` with 1-time reply grants).",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "terminal.inbox",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Inbox policy: `open` (default, any caller) or `replies` (only humans, itself, or granted 1-time replies).\nOmit to inspect the current policy and pending grant count.",
+          "name": "mode",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inbox policy: `open` (default, any caller) or `replies` (only humans, itself, or granted 1-time replies).\nOmit to inspect the current policy and pending grant count."
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/InboxResult"
         }
       }
     },

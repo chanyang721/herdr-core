@@ -15,6 +15,7 @@ Terminals
   label <t> k=v...            set labels
   keep <t> [--off]            recover lost terminals in place (also run --keep)
                               signal death recovers too; streams end on loss, reattach
+  inbox <t> [open|replies]    inspect or set cooperative inbox policy (1-time reply grants)
 
 Talk to programs
   send <t> <text>             paste text and press enter

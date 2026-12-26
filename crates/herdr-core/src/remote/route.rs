@@ -319,6 +319,7 @@ const ON_A_TERMINAL: &[&str] = &[
     "terminal.rm",
     "terminal.label",
     "terminal.keep",
+    "terminal.inbox",
     "terminal.read",
     "terminal.send",
     "terminal.followup",
@@ -578,7 +579,17 @@ pub async fn forward_to(core: &Core, to: &To, method: &str, params: Value) -> Re
                 Duration::ZERO
             };
             let deadline = deadline_for(core, method, &params) + draft;
+            let reply_grant = if method == "terminal.send" {
+                params["terminal"].as_str().and_then(|target| {
+                    crate::inbox::grant_remote_reply_pending(core, id, target, params["caller"].as_str())
+                })
+            } else {
+                None
+            };
             let reply = line.call(name, method, params, deadline).await?;
+            if let Some(g) = reply_grant {
+                g.commit();
+            }
             Ok(if method.starts_with("doc.") { reply } else { localize(core, name, &[calls_me.as_str()], reply) })
         }
     }

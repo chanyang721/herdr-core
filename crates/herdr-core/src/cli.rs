@@ -60,6 +60,8 @@ enum Cmd {
     Label(LabelParams),
     /// Keep a live terminal after loss (--off disables).
     Keep(crate::api::KeepParams),
+    /// Inspect or set a terminal's cooperative inbox policy (`open` or `replies`).
+    Inbox(crate::api::InboxParams),
     /// Paste text into a terminal and press Enter (waits for a person's unfinished draft).
     Send(SendParams),
     /// Queue text to be delivered automatically after the terminal's current turn ends.
@@ -530,6 +532,18 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Keep(p) => {
             let r = call("terminal.keep", to(&p))?;
             let human = describe(&r);
+            Out { json: r, human }
+        }
+        Cmd::Inbox(mut p) => {
+            p.terminal = pick(p.terminal)?;
+            let r = call("terminal.inbox", to(&p))?;
+            let human = format!(
+                "{} inbox: {} ({} reply grant{})",
+                r["terminal"].as_str().unwrap_or("?"),
+                r["inbox"].as_str().unwrap_or("open"),
+                r["grants"].as_u64().unwrap_or(0),
+                if r["grants"].as_u64() == Some(1) { "" } else { "s" },
+            );
             Out { json: r, human }
         }
         Cmd::Label(p) => {

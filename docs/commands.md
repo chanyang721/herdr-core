@@ -25,6 +25,7 @@ Terminals
   label <t> k=v...            set labels
   keep <t> [--off]            recover lost terminals in place (also run --keep)
                               signal death recovers too; streams end on loss, reattach
+  inbox <t> [open|replies]    inspect or set cooperative inbox policy (1-time reply grants)
 
 Talk to programs
   send <t> <text>             paste text and press enter
@@ -267,6 +268,32 @@ Arguments:
 Options:
       --json  JSON output even in a terminal
   -h, --help  Print help
+```
+
+## hc inbox
+
+```text
+Inspect or set a terminal's cooperative inbox policy (`open` or `replies`)
+
+Usage: hc inbox [OPTIONS] [TERMINAL] [MODE]
+
+Arguments:
+  [TERMINAL]
+          The terminal: `t7`, a name, or `machine/t7`
+
+  [MODE]
+          Inbox policy: `open` (default, any caller) or `replies` (only humans, itself, or granted 1-time replies). Omit to inspect the current policy and pending grant count
+
+          Possible values:
+          - open:    Any caller may send (default)
+          - replies: Only humans (no caller terminal), itself, or peers granted a 1-time reply slot
+
+Options:
+      --json
+          JSON output even in a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## hc interrupt

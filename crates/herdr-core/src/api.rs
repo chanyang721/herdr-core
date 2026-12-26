@@ -135,6 +135,9 @@ methods! { Ctx<'_>;
         errors ["not_found", "machine_unknown", "live", "unavailable", "denied"];
     "terminal.keep" => terminal_keep, KeepParams => Public,
         "Set whether a live terminal restarts as a shell after loss, including death by signal without an exit code. Exit with a code and explicit kill close it. Recovery runs on every OS after a grace delay, except while the core stops/restarts or Windows reports session shutdown. Streams end on loss; reattach after restarted.", errors ["not_found", "invalid_params", "unavailable", "denied"];
+    "terminal.inbox" => terminal_inbox, InboxParams => InboxResult,
+        "Inspect or set a terminal's cooperative inbox policy (`open` or `replies` with 1-time reply grants).",
+        errors ["not_found", "machine_unknown", "denied"];
     "terminal.label" => terminal_label, LabelParams => Public,
         "Set or remove labels (free-form `key=value`, never interpreted).",
         errors ["not_found", "machine_unknown", "invalid_params", "unavailable", "denied"];
@@ -592,12 +595,45 @@ async fn terminal_attach(core: Ctx<'_>, p: AttachParams) -> Result<AttachResult,
     })
 }
 
+async fn terminal_inbox(core: Ctx<'_>, p: InboxParams) -> Result<InboxResult, RpcError> {
+    let id = resolve(core, &p.terminal)?;
+    let (terminal, inbox, grants) = {
+        let mut st = core.lock();
+        let mut changed = false;
+        let (terminal, inbox, grants) = {
+            let t = st.reg.terminals.get_mut(&id).expect("resolved");
+            if let Some(mode) = p.mode {
+                t.inbox = mode;
+                changed = true;
+            }
+            let grants: usize = t.reply_grants.values().map(|&n| n as usize).sum();
+            (t.address.clone(), t.inbox, grants)
+        };
+        if changed {
+            core.save(&st);
+        }
+        (terminal, inbox, grants)
+    };
+    core.flush_saved().await?;
+    Ok(InboxResult { terminal, inbox, grants })
+}
+
 async fn terminal_send(core: Ctx<'_>, p: SendParams) -> Result<SendResult, RpcError> {
     let timeout = wait_timeout(core, p.timeout)?; // checked before anything is typed
     let id = resolve(core, &p.terminal)?;
+    let grant_guard = crate::inbox::reserve_send(core, id, p.caller.as_deref())?;
     let text = core.tagged(p.caller.as_deref(), id, &p.text, false);
     let only_if = p.only_if.map(|w| word(&w));
     let sent = core.send(id, &text, p.force, only_if.as_deref()).await?;
+    if let Some(guard) = grant_guard {
+        guard.commit();
+    }
+    if let Some(sender) = p.caller.as_deref().and_then(crate::terminals::parse_id).filter(|&s| s != id) {
+        let mut st = core.lock();
+        if crate::inbox::grant_reply(&mut st, sender, &crate::terminals::address(id)) {
+            core.save(&st);
+        }
+    }
     if let Some(child) = p.caller.as_deref().and_then(crate::terminals::parse_id) {
         let mut st = core.lock();
         if let Some(c) = st
