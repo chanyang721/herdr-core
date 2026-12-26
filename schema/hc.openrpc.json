@@ -281,6 +281,65 @@
         ],
         "type": "object"
       },
+      "FollowUpResult": {
+        "properties": {
+          "deduplicated": {
+            "description": "True when an existing entry matched `(generation, sender, idempotency_key)`.",
+            "type": "boolean"
+          },
+          "generation": {
+            "description": "Target terminal generation this follow-up is bound to.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message_id": {
+            "description": "Unique identifier for this queued follow-up.",
+            "type": "string"
+          },
+          "position": {
+            "description": "1-based queue position while queued.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started": {
+            "description": "Whether the program started working after delivery (null until delivered or if non-reporting).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "Current delivery state: `queued`, `in_flight`, `delivered`, `uncertain`, or `withdrawn`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The program's status word when queued or delivered (null if never reported).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn": {
+            "description": "The turn when queued or delivered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "message_id",
+          "state",
+          "deduplicated",
+          "generation",
+          "turn"
+        ],
+        "type": "object"
+      },
       "Foreground": {
         "properties": {
           "argv": {
@@ -3864,6 +3923,116 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SendResult"
+        }
+      }
+    },
+    {
+      "description": "Queue text to be pasted and submitted once the terminal finishes its current turn, with optional idempotency key and automatic stop-withdraw on interrupt, exit, or loss.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "machine_unknown"
+          },
+          "message": "machine_unknown"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "finished"
+          },
+          "message": "finished"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "unavailable"
+          },
+          "message": "unavailable"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "terminal.followup",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Who is queuing the follow-up (`HC_TERMINAL_ID`, else parent pid).",
+          "name": "caller",
+          "required": false,
+          "schema": {
+            "description": "Who is queuing the follow-up (`HC_TERMINAL_ID`, else parent pid).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Allow delivery even if the program is blocked (default holds while blocked).",
+          "name": "force",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Allow delivery even if the program is blocked (default holds while blocked).",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Deduplication key scoped to (terminal generation, sender, key).",
+          "name": "idempotency_key",
+          "required": false,
+          "schema": {
+            "default": null,
+            "description": "Deduplication key scoped to (terminal generation, sender, key).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "The terminal: `t7`, a name, or `machine/t7`.",
+          "name": "terminal",
+          "required": true,
+          "schema": {
+            "description": "The terminal: `t7`, a name, or `machine/t7`.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Queued and pasted once the current turn ends.",
+          "name": "text",
+          "required": true,
+          "schema": {
+            "description": "Queued and pasted once the current turn ends.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/FollowUpResult"
         }
       }
     },

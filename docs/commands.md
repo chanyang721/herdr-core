@@ -28,6 +28,7 @@ Terminals
 
 Talk to programs
   send <t> <text>             paste text and press enter
+  followup <t> <text>         queue text to deliver after the current turn ends
   keys <t> <keys...>          press keys: enter, esc, up, ctrl+c
   interrupt <t>               press the stop key, report what happened
   wait <t>                    wait until it stops working (--output X: until it prints X,
@@ -213,6 +214,28 @@ Options:
       --on <MACHINE>  On another machine (see `hc machine ls`)
       --cwd <CWD>     Where a relative path starts (default: where hc runs; through the API, the core's; with --on, that machine's home)
   -h, --help          Print help
+```
+
+## hc followup
+
+```text
+Queue text to be delivered automatically after the terminal's current turn ends
+
+Usage: hc followup [OPTIONS] <TERMINAL> <TEXT>
+
+Arguments:
+  <TERMINAL>  The terminal: `t7`, a name, or `machine/t7`
+  <TEXT>      Queued and pasted once the current turn ends
+
+Options:
+      --idempotency-key <IDEMPOTENCY_KEY>
+          Deduplication key scoped to (terminal generation, sender, key)
+      --json
+          JSON output even in a terminal
+      --force
+          Allow delivery even if the program is blocked (default holds while blocked)
+  -h, --help
+          Print help
 ```
 
 ## hc forward

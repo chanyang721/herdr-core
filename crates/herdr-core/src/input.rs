@@ -332,6 +332,9 @@ pub enum Step {
     Write(Vec<u8>),
     Pause(Duration),
     EndDraft(Vec<u8>),
+    /// Writes bytes only if the terminal is still live and its follow-up
+    /// generation still matches; otherwise aborts without sending extra keys.
+    SubmitIfGeneration { bytes: Vec<u8>, generation: u64 },
 }
 
 pub(crate) fn env_ms(var: &str, default: u64) -> Duration {
@@ -352,15 +355,15 @@ pub(crate) fn draft_timeout(config: &std::path::Path) -> Duration {
 }
 
 /// How long `send` watches for the program to start working.
-fn started_window() -> Duration {
+pub(crate) fn started_window() -> Duration {
     env_ms("HC_STARTED_MS", 5000)
 }
 
-fn working(t: &Terminal) -> bool {
+pub(crate) fn working(t: &Terminal) -> bool {
     t.status.as_ref().is_some_and(|s| s.state == "working")
 }
 
-fn state_word(t: &Terminal) -> Option<String> {
+pub(crate) fn state_word(t: &Terminal) -> Option<String> {
     crate::status::state(t).map(String::from)
 }
 
@@ -412,6 +415,19 @@ impl Core {
         submits: bool,
         prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
+        self.type_in_guarded(id, quiet, submits, prepare).await.map(|(out, _)| out)
+    }
+
+    /// Like `type_in`, and also reports whether every `Step::SubmitIfGeneration`
+    /// step succeeded (false if generation changed or terminal died after paste
+    /// and before Enter).
+    pub(crate) async fn type_in_guarded<T>(
+        &self,
+        id: u32,
+        quiet: Duration,
+        submits: bool,
+        prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
+    ) -> Result<(T, bool), RpcError> {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
         let sends = self.lock().sends.entry(id).or_default().clone();
@@ -473,6 +489,7 @@ impl Core {
                 }
             }
         };
+        let mut submitted = true;
         for step in steps {
             match step {
                 Step::FirstTask(bytes) => {
@@ -491,11 +508,27 @@ impl Core {
                         link.input(id, &bytes);
                     }
                 }
+                Step::SubmitIfGeneration { bytes, generation } => {
+                    let st = self.lock();
+                    let ok = st.followups.generation(id) == generation
+                        && st.reg.terminals.get(&id).is_some_and(|t| t.is_live());
+                    if ok {
+                        if let Some(link) = st.link(id) {
+                            link.input(id, &bytes);
+                        } else {
+                            submitted = false;
+                            break;
+                        }
+                    } else {
+                        submitted = false;
+                        break;
+                    }
+                }
                 Step::Pause(d) => tokio::time::sleep(d).await,
             }
         }
         drop(_busy);
-        Ok(out)
+        Ok((out, submitted))
     }
 
     /// Paste + Enter, after a person has paused typing. Refuses a blocked
@@ -578,7 +611,7 @@ impl Core {
     /// A starting agent can report before it is ready for a paste (Pi swaps its
     /// input box right after its first report and drops a paste in flight):
     /// in its first seconds, wait until its screen has been still a moment.
-    async fn settle(&self, id: u32) -> Result<(), RpcError> {
+    pub(crate) async fn settle(&self, id: u32) -> Result<(), RpcError> {
         let deadline = Instant::now() + SETTLE_MAX;
         loop {
             let ready = {
@@ -627,11 +660,17 @@ impl Core {
     /// Esc for programs that report status, else ctrl+c; then watch what happens.
     pub async fn interrupt(&self, id: u32, timeout: Duration) -> Result<(Interrupted, String), RpcError> {
         let (reported, pid) = {
-            let st = self.lock();
+            let mut st = self.lock();
             let t = st.reg.terminals.get(&id).ok_or_else(|| RpcError::new("not_found", "terminal removed", ""))?;
             t.check_program()?;
-            (t.reported, t.pid.unwrap_or(0) as i32)
+            let res = (t.reported, t.pid.unwrap_or(0) as i32);
+            // Stop-withdraw: interrupting a terminal bumps its generation and
+            // withdraws any queued follow-ups before typing the stop key, while
+            // keeping any uncertain-paste hold active until the turn advances.
+            st.followups.withdraw_terminal(id, false);
+            res
         };
+        self.changed.notify_waiters();
         let before = if reported { -1 } else { self.foreground(id).await };
         let key = self
             .type_in(id, Duration::ZERO, false, |st, t| {

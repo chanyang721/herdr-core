@@ -120,6 +120,8 @@ pub struct State {
     pub mirror_bytes: HashMap<String, usize>,
     /// Puts arriving in pieces from other cores, by transfer handle.
     pub puts: HashMap<String, crate::put::Transfer>,
+    /// Turn-gated follow-up message queues, generations, and idempotency records.
+    pub followups: crate::followup::Store,
 }
 
 pub struct Link {
@@ -383,6 +385,7 @@ impl Core {
             let change = crate::status::reset(t);
             self.status_changed(st, id, change);
         }
+        st.followups.withdraw_terminal(id, true);
         st.reg.finish(id, exit.code, exit.signal, reason, now_ms());
         let finished_ms = st.reg.terminals.get(&id).and_then(|t| t.finished_ms);
         let end = serde_json::json!({"reason": reason, "exit_code": exit.code, "signal": exit.signal, "finished_ms": finished_ms});
@@ -454,6 +457,7 @@ impl Core {
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         crate::api::forget_puts(st, |t| t.terminal == id);
+        st.followups.forget_terminal(id);
         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));
         self.save(st);
     }
