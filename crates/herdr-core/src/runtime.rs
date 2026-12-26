@@ -109,6 +109,19 @@ pub struct State {
     pub network_id: Option<[u8; 32]>,
     /// Provisional callback grants: (parent, machine) -> (runs pending, keep after failure).
     pub afar_runs: HashMap<(u32, String), (usize, bool)>,
+    /// In-flight remote `terminal.send` provisional reply slots: (sender, peer) -> queue of
+    /// `(consumed, committed)` flags so replies during `--wait` succeed without evicting `reply_grants`.
+    pub pending_send_grants: HashMap<
+        (u32, String),
+        std::collections::VecDeque<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>,
+    >,
+    /// In-flight remote `terminal.run` child reply slots keyed 1-to-1 by
+    /// `(parent, machine_id, hc.run_mark)` -> `(consumed, committed)` so each spawned remote child
+    /// owns its exact initial reply slot while `--wait` is active.
+    pub pending_child_runs: HashMap<
+        (u32, String, String),
+        (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>),
+    >,
     /// What a machine must hear once its line is back (a parent here finished).
     pub machine_outbox: HashMap<String, Vec<serde_json::Value>>,
     /// When each holder was last reconnected to after our reading of it failed.

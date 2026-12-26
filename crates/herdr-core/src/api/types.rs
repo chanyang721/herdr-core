@@ -442,6 +442,25 @@ pub struct KeepParams {
     pub keep: bool,
 }
 
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct InboxParams {
+    /// The terminal: `t7`, a name, or `machine/t7`.
+    #[arg(default_value = "", hide_default_value = true)]
+    pub terminal: String,
+    /// Inbox policy: `open` (default, any caller) or `replies` (only humans, itself, or granted 1-time replies).
+    /// Omit to inspect the current policy and pending grant count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::terminals::InboxMode>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct InboxResult {
+    pub terminal: String,
+    pub inbox: crate::terminals::InboxMode,
+    /// Total pending 1-time reply grants currently held by this terminal.
+    pub grants: usize,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct RemoveResult {
     pub removed: String,

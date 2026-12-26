@@ -10,6 +10,23 @@ pub const RETAIN_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_FINISHED: usize = 500;
 pub const KEEP_RETRY_MS: u64 = 1500;
 
+/// Who may send messages into a terminal (`terminal.send`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxMode {
+    /// Any caller may send (default).
+    #[default]
+    Open,
+    /// Only humans (no caller terminal), itself, or peers granted a 1-time reply slot.
+    Replies,
+}
+
+impl InboxMode {
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Terminal {
     /// `t7`: this terminal forever on this core.
@@ -144,6 +161,13 @@ pub struct Terminal {
     /// Machines (core ids) it started work on: they may call back to it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub afar: std::collections::BTreeSet<String>,
+    /// Who may send messages to this terminal (`open` or `replies`).
+    #[serde(default, skip_serializing_if = "InboxMode::is_open")]
+    pub inbox: InboxMode,
+    /// Remaining 1-time reply grants per canonical peer address (private).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(skip)]
+    pub reply_grants: BTreeMap<String, u32>,
 }
 
 impl Terminal {
@@ -320,11 +344,19 @@ impl Registry {
                 paste_gap_ms: new.template.as_ref().and_then(|t| t.paste_gap_ms),
                 foreground: None,
                 afar: Default::default(),
+                inbox: InboxMode::Open,
+                reply_grants: BTreeMap::new(),
                 template: new.template.map(|t| t.name),
                 first_message: None,
                 holder: None,
             },
         );
+        // If a local parent spawned this child, grant the parent 1 initial reply slot for it
+        // through the bounded inbox grant helper.
+        let child_addr = address(id);
+        if let Some(parent_id) = self.terminals.get(&id).and_then(|t| t.parent.as_deref()).and_then(parse_id) {
+            crate::inbox::grant_reply_in_reg(self, parent_id, &child_addr);
+        }
         Ok(id)
     }
 
@@ -442,6 +474,7 @@ const PRIVATE: &[&str] = &[
     "full_screen",
     "win32_input",
     "afar",
+    "reply_grants",
     "last_cwd",
     "restart_env",
     "restart_after_ms",

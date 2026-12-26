@@ -93,6 +93,7 @@ minutes and leaves the program running; use the address it prints.
 `hc read <t>` shows its screen. `blocked` means a person is needed: read the
 question and ask your user; don't answer permission prompts yourself.
 `hc keys <t> ...` presses keys, `hc interrupt <t>` stops its current turn.
+`hc inbox <t> replies` limits `hc send` into `<t>` to humans, itself, or 1-time replies to peers `<t>` messaged (`hc inbox <t> open` restores open delivery).
 `hc get <t>` shows one terminal's state, `hc attach <t>` lets a person take
 it over, `hc put <t> <file>` sends a file next to it (on its machine),
 `hc label` tags terminals, and `hc keep <t>` brings a lost terminal back
